@@ -1,0 +1,828 @@
+"""
+Real-Time Obstacle Detection & Avoidance Pathing
+=================================
+A single-file, off-the-shelf implementation using:
+    - OpenCV (webcam + visualization)
+    - Ultralytics (YOLO11 object detection)
+    - Hugging Face Transformers (Depth Anything V2 depth estimation)
+
+Data Flow:
+----------
+1. Webcam Feed (BGR) → RGB
+2. YOLO11 → 2D bounding boxes (every frame)
+3. Depth Anything V2 → depth map (async, background thread)
+4. IoU Tracker → stable object tracks across frames
+5. Threat Scorer → ranks obstacles by danger (closeness × size × position)
+6. Finite State Machine → decides drone behaviour (CRUISE, AVOID, etc.)
+7. Virtual Potential Field → avoidance vector (weighted by threat scores)
+8. Bezier Path → projected flight path from avoidance vector
+9. Visualisation → boxes, vectors, path, FSM state, threat scores
+
+Controls:
+---------
+    Press 'q' to quit the application.
+"""
+
+import cv2
+import numpy as np
+import torch
+import threading
+import queue
+from ultralytics import YOLO
+from transformers import pipeline
+from PIL import Image
+
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+# ---- Potential Field ----
+REPULSION_GAIN = 800.0
+DEPTH_THRESHOLD = 50.0   # uint8: values BELOW this ignored (too far)
+
+# ---- Depth Model ----
+DEPTH_SCALE = 0.25        # 160x120 input → ~35ms GPU
+
+# ---- YOLO ----
+YOLO_CONFIDENCE = 0.15
+
+# ---- Depth Sampling ----
+DEPTH_SAMPLE_RADIUS = 6   # median filter region around centroid
+
+# ---- Tracker ----
+TRACK_COAST_FRAMES = 5    # frames to keep lost tracks alive
+IOU_MATCH_THRESHOLD = 0.3
+
+# ---- Steering ----
+STEER_THRESHOLD = 0.10
+CENTER_DEADZONE_X = 30
+CENTER_DEADZONE_Y = 30
+
+# ---- Threat Scorer ----
+# Weights for the threat score formula:
+#   threat = w_closeness * closeness
+#          + w_size      * box_area / frame_area
+#          + w_headon    * (1 - |lateral_offset| / half_width)
+#          + w_age       * min(track_age / 30, 1.0)
+THREAT_W_CLOSENESS = 0.50
+THREAT_W_SIZE      = 0.10
+THREAT_W_HEADON    = 0.30
+THREAT_W_AGE       = 0.10
+# Objects with threat score above this are considered "dangerous".
+THREAT_DANGER_THRESHOLD = 0.30
+
+# ---- Finite State Machine ----
+# The drone operates in one of these states:
+#   CRUISE           – fly straight, normal flight
+#   AVOID_LEFT       – committed leftward turn
+#   AVOID_RIGHT      – committed rightward turn
+#   CLIMB            – committed upward move
+#   DESCEND          – committed downward move
+#   EMERGENCY_STOP   – obstacle too close, hover and reassess
+
+# How many consecutive frames the primary threat must exceed the danger
+# threshold before entering an avoidance state.
+FSM_ENGAGE_FRAMES = 3
+# How many frames to STAY in an avoidance state AFTER the threat drops
+# below threshold.  Prevents oscillation.
+FSM_HYSTERESIS_FRAMES = 8
+# How close (uint8 depth value) an obstacle must be to trigger EMERGENCY_STOP.
+FSM_EMERGENCY_CLOSENESS = 220   # ~86% closeness
+
+# ---- Path Planning ----
+PATH_WAYPOINTS = 30
+PATH_MAX_OFFSET_X = 220.0
+PATH_MAX_OFFSET_Y = 100.0
+
+# ---- Display ----
+SHOW_FPS = True
+WEBCAM_INDEX = 0
+YOLO_MODEL_NAME = "yolo11n.pt"
+DEPTH_MODEL_NAME = "depth-anything/Depth-Anything-V2-Small-hf"
+
+
+# =============================================================================
+# 1. MODEL LOADING
+# =============================================================================
+
+def load_models():
+    device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+    print(f"[INFO] Loading YOLO11 model on {device_str}...")
+    yolo_model = YOLO(YOLO_MODEL_NAME)
+    yolo_model.to(device_str)
+
+    print(f"[INFO] Loading Depth Anything V2 model on {device_str}...")
+    depth_pipe = pipeline(
+        task="depth-estimation",
+        model=DEPTH_MODEL_NAME,
+        device=0 if torch.cuda.is_available() else -1,
+    )
+
+    print("[INFO] Models loaded successfully.")
+    return yolo_model, depth_pipe
+
+
+# =============================================================================
+# 2. IoU TRACKER
+# =============================================================================
+
+def box_iou(a, b):
+    xa, ya = max(a[0], b[0]), max(a[1], b[1])
+    xb, yb = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, xb - xa) * max(0.0, yb - ya)
+    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / (area_a + area_b - inter + 1e-6)
+
+
+def sample_depth_region(depth_map, cx, cy, radius):
+    dh, dw = depth_map.shape[:2]
+    x1, x2 = max(int(cx) - radius, 0), min(int(cx) + radius + 1, dw)
+    y1, y2 = max(int(cy) - radius, 0), min(int(cy) + radius + 1, dh)
+    return float(np.median(depth_map[y1:y2, x1:x2]))
+
+
+def update_tracks(tracked, detections, frame_count):
+    track_boxes = [t["box"] for t in tracked]
+    det_boxes = [d["box"] for d in detections]
+
+    matched_ti = set()
+    matched_di = set()
+
+    if track_boxes and det_boxes:
+        for di, dbox in enumerate(det_boxes):
+            best_iou, best_ti = IOU_MATCH_THRESHOLD, -1
+            for ti, tbox in enumerate(track_boxes):
+                if ti in matched_ti:
+                    continue
+                iou = box_iou(dbox, tbox)
+                if iou > best_iou:
+                    best_iou, best_ti = iou, ti
+            if best_ti >= 0:
+                matched_ti.add(best_ti)
+                matched_di.add(di)
+                d = detections[di]
+                t = tracked[best_ti]
+                for key in ("box", "centroid_x", "centroid_y", "depth", "class_name"):
+                    t[key] = d[key]
+                t["last_seen"] = frame_count
+
+    active = []
+    for ti, t in enumerate(tracked):
+        if ti in matched_ti:
+            active.append(t)
+        elif frame_count - t["last_seen"] < TRACK_COAST_FRAMES:
+            active.append(t)
+
+    for di, d in enumerate(detections):
+        if di not in matched_di:
+            active.append({
+                "box": d["box"],
+                "centroid_x": d["centroid_x"],
+                "centroid_y": d["centroid_y"],
+                "depth": d["depth"],
+                "class_name": d["class_name"],
+                "age": frame_count,
+                "last_seen": frame_count,
+            })
+
+    return active
+
+
+# =============================================================================
+# 3. THREAT SCORER
+# =============================================================================
+
+def score_threats(tracked_objects, frame_width, frame_height, frame_count):
+    """
+    Rank every tracked object by how dangerous it is to the drone.
+
+    Returns a list of dicts (sorted highest-threat first).  Each dict adds
+    'threat_score', 'closeness', 'box_area_frac', 'headon_factor' to the
+    original track data so the FSM and visualisation can use them.
+    """
+    cx_frame = frame_width / 2.0
+    half_w = frame_width / 2.0
+    frame_area = frame_width * frame_height
+
+    scored = []
+    for t in tracked_objects:
+        depth_raw = t["depth"]
+        if depth_raw < DEPTH_THRESHOLD:
+            continue
+
+        closeness = depth_raw / 255.0
+
+        x1, y1, x2, y2 = t["box"]
+        box_area = max(0.0, (x2 - x1) * (y2 - y1))
+        box_area_frac = box_area / frame_area
+
+        lateral_offset = abs(t["centroid_x"] - cx_frame)
+        headon = 1.0 - min(lateral_offset / half_w, 1.0)
+
+        track_age = min((frame_count - t["age"]) / 30.0, 1.0)
+
+        threat = (
+            THREAT_W_CLOSENESS * closeness +
+            THREAT_W_SIZE      * box_area_frac * 100.0 +
+            THREAT_W_HEADON    * headon +
+            THREAT_W_AGE       * track_age
+        )
+
+        scored.append({
+            **t,
+            "threat_score": threat,
+            "closeness": closeness,
+            "box_area_frac": box_area_frac,
+            "headon_factor": headon,
+        })
+
+    scored.sort(key=lambda x: x["threat_score"], reverse=True)
+    return scored
+
+
+# =============================================================================
+# 4. FINITE STATE MACHINE
+# =============================================================================
+
+# Valid states and the transitions between them.
+FSM_STATES = {"CRUISE", "AVOID_LEFT", "AVOID_RIGHT", "CLIMB",
+              "DESCEND", "EMERGENCY_STOP"}
+
+
+def fsm_update(current_state, danger_counter, clear_counter,
+               primary_threat, frame_width, frame_height):
+    """
+    Decide the next FSM state.
+
+    Parameters
+    ----------
+    current_state : str
+    danger_counter : int  — consecutive frames danger threshold exceeded
+    clear_counter  : int  — consecutive frames threat below threshold
+    primary_threat : dict or None  — the #1 ranked threat
+    frame_width, frame_height : int
+
+    Returns
+    -------
+    next_state : str
+    danger_counter : int
+    clear_counter : int
+    reason : str  — human-readable explanation of the transition
+    """
+    next_state = current_state
+    reason = ""
+
+    cx = frame_width / 2.0
+
+    # Determine whether we are in danger right now.
+    in_danger = (
+        primary_threat is not None and
+        primary_threat["threat_score"] >= THREAT_DANGER_THRESHOLD
+    )
+
+    # Emergency check: very close obstacle filling a large portion of the frame.
+    if primary_threat is not None:
+        if primary_threat["depth"] >= FSM_EMERGENCY_CLOSENESS:
+            if next_state != "EMERGENCY_STOP":
+                reason = "Obstacle extremely close, emergency stop"
+            return "EMERGENCY_STOP", 0, 0, reason
+
+    # Danger / clear counters.
+    if in_danger:
+        danger_counter += 1
+        clear_counter = 0
+    else:
+        danger_counter = max(0, danger_counter - 1)
+        clear_counter += 1
+
+    if current_state == "CRUISE":
+        if danger_counter >= FSM_ENGAGE_FRAMES:
+            px, py = primary_threat["centroid_x"], primary_threat["centroid_y"]
+            dx = px - cx
+
+            if abs(dx) < CENTER_DEADZONE_X * 2:
+                # Obstacle dead ahead — pick a side based on secondary threats
+                # or default to right.
+                if dx > 0:
+                    next_state = "AVOID_LEFT"
+                else:
+                    next_state = "AVOID_RIGHT"
+                reason = "Obstacle dead ahead, evading"
+            elif dx > 0:
+                next_state = "AVOID_LEFT"
+                reason = "Obstacle on right, avoiding left"
+            else:
+                next_state = "AVOID_RIGHT"
+                reason = "Obstacle on left, avoiding right"
+
+    elif current_state in ("AVOID_LEFT", "AVOID_RIGHT"):
+        if clear_counter >= FSM_HYSTERESIS_FRAMES:
+            next_state = "CRUISE"
+            reason = "Path clear, resuming cruise"
+
+    elif current_state in ("CLIMB", "DESCEND"):
+        if clear_counter >= FSM_HYSTERESIS_FRAMES:
+            next_state = "CRUISE"
+            reason = "Path clear, resuming cruise"
+
+    elif current_state == "EMERGENCY_STOP":
+        if clear_counter >= FSM_HYSTERESIS_FRAMES * 2:
+            next_state = "CRUISE"
+            reason = "Emergency cleared, resuming cruise"
+
+    return next_state, danger_counter, clear_counter, reason
+
+
+def fsm_steering_bias(state, avoidance_x, avoidance_y):
+    """
+    Modify the raw avoidance vector based on the FSM state.
+    Returns (biased_x, biased_y).
+
+    When the FSM commits to a direction, we amplify that component and
+    suppress the opposite to prevent conflicting forces from flipping the
+    decision mid-manoeuvre.
+    """
+    if state == "CRUISE":
+        return avoidance_x, avoidance_y
+
+    if state == "AVOID_LEFT":
+        # Amplify leftward push, kill rightward push.
+        biased_x = min(avoidance_x, 0.0) * 1.5
+        return max(biased_x, -1.0), avoidance_y
+
+    if state == "AVOID_RIGHT":
+        biased_x = max(avoidance_x, 0.0) * 1.5
+        return min(biased_x, 1.0), avoidance_y
+
+    if state == "CLIMB":
+        biased_y = max(avoidance_y, 0.0) * 1.5
+        return avoidance_x, min(biased_y, 1.0)
+
+    if state == "DESCEND":
+        biased_y = min(avoidance_y, 0.0) * 1.5
+        return avoidance_x, max(biased_y, -1.0)
+
+    if state == "EMERGENCY_STOP":
+        return 0.0, 0.0
+
+    return avoidance_x, avoidance_y
+
+
+# =============================================================================
+# 5. VIRTUAL POTENTIAL FIELD
+# =============================================================================
+
+def compute_avoidance_vector(detections, frame_width, frame_height):
+    center_x = frame_width / 2.0
+    center_y = frame_height / 2.0
+
+    total_force_x = 0.0
+    total_force_y = 0.0
+    forces = []
+
+    for det in detections:
+        cx, cy = det["centroid_x"], det["centroid_y"]
+        depth_raw = det["depth"]
+
+        if depth_raw < DEPTH_THRESHOLD:
+            continue
+
+        closeness = depth_raw / 255.0
+
+        delta_x = cx - center_x
+        delta_y = cy - center_y
+
+        if abs(delta_x) < CENTER_DEADZONE_X:
+            delta_x = 0.0
+        if abs(delta_y) < CENTER_DEADZONE_Y:
+            delta_y = 0.0
+
+        direction_x = -np.sign(delta_x) if delta_x != 0 else 0
+        direction_y = -np.sign(delta_y) if delta_y != 0 else 0
+
+        magnitude = closeness * REPULSION_GAIN
+        force_x = direction_x * (magnitude / frame_width)
+        force_y = direction_y * (magnitude / frame_height)
+
+        draw_scale = 150.0 * closeness
+        end_x = cx + direction_x * draw_scale
+        end_y = cy + direction_y * draw_scale
+
+        forces.append({
+            "start_x": int(cx), "start_y": int(cy),
+            "end_x": int(end_x), "end_y": int(end_y),
+            "force_x": force_x, "force_y": force_y,
+            "magnitude": np.sqrt(force_x ** 2 + force_y ** 2),
+        })
+
+        total_force_x += force_x
+        total_force_y += force_y
+
+    horizontal_vector = np.clip(total_force_x, -1.0, 1.0)
+    vertical_vector = np.clip(total_force_y, -1.0, 1.0)
+
+    return horizontal_vector, vertical_vector, forces
+
+
+# =============================================================================
+# 6. PATH PLANNING
+# =============================================================================
+
+def trace_avoidance_path(w, h, avoidance_x, avoidance_y):
+    start_x = w / 2.0
+    start_y = h - 20.0
+    forward_reach = h * 0.65
+
+    offset_x = avoidance_x * PATH_MAX_OFFSET_X
+    offset_y = avoidance_y * PATH_MAX_OFFSET_Y
+
+    ctrl_x = start_x + offset_x * 0.45
+    ctrl_y = start_y - forward_reach * 0.50 + offset_y * 0.35
+    end_x = start_x + offset_x
+    end_y = start_y - forward_reach + offset_y
+
+    waypoints = []
+    for i in range(PATH_WAYPOINTS):
+        t = i / (PATH_WAYPOINTS - 1)
+        x = (1 - t) ** 2 * start_x + 2 * (1 - t) * t * ctrl_x + t ** 2 * end_x
+        y = (1 - t) ** 2 * start_y + 2 * (1 - t) * t * ctrl_y + t ** 2 * end_y
+        waypoints.append((
+            int(np.clip(x, 10.0, w - 10.0)),
+            int(np.clip(y, 10.0, h - 80.0)),
+        ))
+    return waypoints
+
+
+# =============================================================================
+# 7. MAIN LOOP
+# =============================================================================
+
+def main():
+    yolo_model, depth_pipe = load_models()
+
+    cap = cv2.VideoCapture(WEBCAM_INDEX)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open webcam index {WEBCAM_INDEX}")
+
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+    fps = 0.0
+    prev_time = cv2.getTickCount()
+
+    depth_map = None
+    sw = sh = dh = dw = 0
+    frame_count = 0
+    tracked_objects = []
+
+    # FSM state (persists across frames).
+    fsm_state = "CRUISE"
+    fsm_danger_counter = 0
+    fsm_clear_counter = 0
+    fsm_reason = "Initialising"
+
+    print("[INFO] Starting video loop. Press 'q' to exit.")
+
+    while True:
+        ret, frame_bgr = cap.read()
+        if not ret:
+            print("[WARN] Frame capture failed. Retrying...")
+            continue
+
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        h, w = frame_rgb.shape[:2]
+
+        # =====================================
+        # ASYNC DEPTH (background thread, non-blocking after first frame)
+        # =====================================
+        if not hasattr(main, '_depth_job'):
+            main._depth_job = {
+                "frame": None, "result": None,
+                "lock": threading.Lock(), "pending": False,
+            }
+
+        depth_state = main._depth_job
+
+        def _run_depth_once(img):
+            return np.array(depth_pipe(Image.fromarray(img))["depth"])
+
+        small_w = int(w * DEPTH_SCALE)
+        small_h = int(h * DEPTH_SCALE)
+        sw, sh = small_w, small_h
+        frame_small = cv2.resize(frame_rgb, (small_w, small_h),
+                                 interpolation=cv2.INTER_AREA)
+
+        with depth_state["lock"]:
+            if not depth_state["pending"]:
+                depth_state["pending"] = True
+                depth_state["frame"] = frame_small.copy()
+                t = threading.Thread(
+                    target=lambda: depth_state.update(
+                        {"result": _run_depth_once(depth_state["frame"]),
+                         "pending": False}
+                    ), daemon=True)
+                t.start()
+
+        if depth_state["result"] is not None:
+            depth_map = depth_state["result"]
+            dh, dw = depth_map.shape[:2]
+
+        if depth_map is None:
+            frame_count += 1
+            cv2.imshow("Obstacle Detection & Avoidance", frame_bgr)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+            continue
+
+        # =====================================
+        # YOLO DETECTION (every frame)
+        # =====================================
+        results = yolo_model(frame_rgb, verbose=False, conf=YOLO_CONFIDENCE,
+                             device="cuda:0" if torch.cuda.is_available() else "cpu")
+        result = results[0]
+
+        detections = []
+        if result.boxes is not None:
+            boxes = result.boxes.xyxy.cpu().numpy()
+            classes = result.boxes.cls.cpu().numpy().astype(int)
+
+            for box, cls_idx in zip(boxes, classes):
+                x1, y1, x2, y2 = box
+                cx_frame = (x1 + x2) / 2.0
+                cy_frame = (y1 + y2) / 2.0
+
+                cx_depth = int((cx_frame / sw) * dw)
+                cy_depth = int((cy_frame / sh) * dh)
+                cx_depth = np.clip(cx_depth, 0, dw - 1)
+                cy_depth = np.clip(cy_depth, 0, dh - 1)
+
+                depth_value = sample_depth_region(
+                    depth_map, cx_depth, cy_depth, DEPTH_SAMPLE_RADIUS)
+
+                detections.append({
+                    "box": (float(x1), float(y1), float(x2), float(y2)),
+                    "centroid_x": cx_frame,
+                    "centroid_y": cy_frame,
+                    "depth": depth_value,
+                    "class_name": result.names.get(cls_idx, "object"),
+                })
+
+        # =====================================
+        # TRACKER → THREAT SCORER → FSM → POTENTIAL FIELD → PATH
+        # =====================================
+        tracked_objects = update_tracks(tracked_objects, detections, frame_count)
+
+        # Build dicts for the potential field (backward-compatible keys).
+        tracked_dets = [
+            {k: v for k, v in t.items()
+             if k in ("centroid_x", "centroid_y", "depth", "class_name")}
+            for t in tracked_objects
+        ]
+
+        # ---- Threat Scorer ----
+        scored_threats = score_threats(
+            tracked_objects, w, h, frame_count)
+        primary_threat = scored_threats[0] if scored_threats else None
+
+        # ---- FSM Update ----
+        fsm_state, fsm_danger_counter, fsm_clear_counter, fsm_reason = \
+            fsm_update(fsm_state, fsm_danger_counter, fsm_clear_counter,
+                       primary_threat, w, h)
+
+        # ---- Potential Field (from tracked objects) ----
+        avoidance_x, avoidance_y, forces = compute_avoidance_vector(
+            tracked_dets, w, h)
+
+        # ---- FSM Steering Bias ----
+        biased_x, biased_y = fsm_steering_bias(
+            fsm_state, avoidance_x, avoidance_y)
+
+        # ---- Steering Command (uses biased vector) ----
+        is_avoiding = (fsm_state != "CRUISE" and
+                       fsm_state != "EMERGENCY_STOP")
+
+        # Command label for display.
+        if fsm_state == "EMERGENCY_STOP":
+            command = "EMERGENCY STOP"
+        elif fsm_state == "CRUISE":
+            command = "FLY STRAIGHT"
+        else:
+            # Use the biased vector for command text.
+            cmd_parts = []
+            if abs(biased_y) > STEER_THRESHOLD:
+                cmd_parts.append("FLY UP" if biased_y > 0 else "FLY DOWN")
+            if abs(biased_x) > STEER_THRESHOLD:
+                cmd_parts.append("TURN RIGHT" if biased_x > 0 else "TURN LEFT")
+            command = " + ".join(cmd_parts) if cmd_parts else "FLY STRAIGHT"
+
+        # =====================================
+        # DRAWING
+        # =====================================
+
+        # ---- Tracked Objects (boxes + labels + threat scores) ----
+        for t in scored_threats:
+            x1, y1, x2, y2 = t["box"]
+            cx_frame = t["centroid_x"]
+            cy_frame = t["centroid_y"]
+            depth_value = t["depth"]
+            class_name = t["class_name"]
+            threat = t.get("threat_score", 0.0)
+
+            coasting = (frame_count - t["last_seen"]) > 0
+
+            # Box colour: red if primary threat, orange if coasting, green otherwise.
+            is_primary = (
+                primary_threat is not None and
+                t["box"] == primary_threat["box"]
+            )
+            if is_primary and threat >= THREAT_DANGER_THRESHOLD:
+                box_color = (0, 0, 255)       # red = primary danger
+            elif coasting:
+                box_color = (0, 165, 255)     # orange = coasting
+            else:
+                box_color = (0, 255, 0)       # green = active, not dangerous
+
+            thickness = 3 if is_primary else 2
+
+            cv2.rectangle(
+                frame_bgr,
+                (int(x1), int(y1)), (int(x2), int(y2)),
+                color=box_color, thickness=thickness,
+            )
+            cv2.circle(
+                frame_bgr, (int(cx_frame), int(cy_frame)),
+                radius=5 if is_primary else 4,
+                color=(0, 0, 255), thickness=-1,
+            )
+
+            closeness_pct = int((depth_value / 255.0) * 100)
+            label = "{} T:{:.2f} D:{:.0f}".format(
+                class_name, threat, depth_value)
+            if coasting:
+                label += " [C]"
+            if is_primary and threat >= THREAT_DANGER_THRESHOLD:
+                label += " !"
+            cv2.putText(
+                frame_bgr, label,
+                org=(int(x1), int(y1) - 10),
+                fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+                fontScale=0.45, color=(255, 255, 255), thickness=2,
+            )
+
+        # ---- Avoidance Vectors ----
+        for force in forces:
+            cv2.arrowedLine(
+                frame_bgr,
+                (force["start_x"], force["start_y"]),
+                (force["end_x"], force["end_y"]),
+                color=(0, 0, 255), thickness=2, tipLength=0.3,
+            )
+
+        # ---- Flight Path (bezier from biased avoidance vector) ----
+        waypoints = trace_avoidance_path(w, h, biased_x, biased_y)
+        if len(waypoints) >= 2:
+            for i in range(len(waypoints) - 1):
+                if is_avoiding:
+                    t_val = i / max(len(waypoints) - 2, 1)
+                    b_val = int(255 * (1.0 - t_val))
+                    g_val = int(255 * (1.0 - t_val * 0.5))
+                    r_val = int(255 * t_val)
+                    colour = (b_val, g_val, r_val)
+                    thickness = 3
+                else:
+                    colour = (0, 180, 0)
+                    thickness = 2
+
+                cv2.line(
+                    frame_bgr,
+                    waypoints[i], waypoints[i + 1],
+                    color=colour, thickness=thickness, lineType=cv2.LINE_AA,
+                )
+
+            cv2.circle(frame_bgr, waypoints[0], 6, (255, 150, 0), -1)
+
+            if is_avoiding:
+                for i in range(5, len(waypoints), 5):
+                    cv2.circle(frame_bgr, waypoints[i], 2, (0, 255, 255), -1)
+                fx, fy = waypoints[-1]
+                cv2.drawMarker(
+                    frame_bgr, (fx, fy),
+                    color=(0, 255, 255),
+                    markerType=cv2.MARKER_CROSS, markerSize=10, thickness=2,
+                )
+
+        # ---- Crosshair & Deadzone ----
+        center_x, center_y = int(w / 2), int(h / 2)
+        cv2.line(frame_bgr, (center_x, 0), (center_x, h),
+                 color=(255, 255, 255), thickness=1)
+        cv2.line(frame_bgr, (0, center_y), (w, center_y),
+                 color=(255, 255, 255), thickness=1)
+        cv2.line(frame_bgr, (center_x - CENTER_DEADZONE_X, 0),
+                 (center_x - CENTER_DEADZONE_X, h),
+                 color=(128, 128, 128), thickness=1)
+        cv2.line(frame_bgr, (center_x + CENTER_DEADZONE_X, 0),
+                 (center_x + CENTER_DEADZONE_X, h),
+                 color=(128, 128, 128), thickness=1)
+        cv2.line(frame_bgr, (0, center_y - CENTER_DEADZONE_Y),
+                 (w, center_y - CENTER_DEADZONE_Y),
+                 color=(128, 128, 128), thickness=1)
+        cv2.line(frame_bgr, (0, center_y + CENTER_DEADZONE_Y),
+                 (w, center_y + CENTER_DEADZONE_Y),
+                 color=(128, 128, 128), thickness=1)
+
+        # ---- Command Bar ----
+        bar_top = h - 90
+        cv2.rectangle(frame_bgr, (0, bar_top), (w, h),
+                      color=(0, 0, 0), thickness=-1)
+
+        # FSM state colour.
+        state_colours = {
+            "CRUISE": (0, 255, 0),
+            "AVOID_LEFT": (0, 165, 255),
+            "AVOID_RIGHT": (0, 165, 255),
+            "CLIMB": (255, 165, 0),
+            "DESCEND": (255, 165, 0),
+            "EMERGENCY_STOP": (0, 0, 255),
+        }
+        state_colour = state_colours.get(fsm_state, (255, 255, 255))
+
+        line1 = "{} | CMD: {}".format(fsm_state, command)
+        cv2.putText(
+            frame_bgr, line1,
+            org=(20, h - 55),
+            fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+            fontScale=0.55, color=state_colour, thickness=2,
+        )
+
+        threat_label = "Threat: {}".format(
+            "{:.2f} ({})".format(
+                primary_threat["threat_score"],
+                primary_threat["class_name"],
+            ) if primary_threat else "none"
+        )
+        line2 = "{} | Bias: X:{:+.3f} Y:{:+.3f} | {}".format(
+            threat_label, biased_x, biased_y, fsm_reason)
+        cv2.putText(
+            frame_bgr, line2,
+            org=(20, h - 25),
+            fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+            fontScale=0.45, color=(200, 200, 200), thickness=1,
+        )
+
+        # ---- FPS ----
+        if SHOW_FPS:
+            curr_time = cv2.getTickCount()
+            time_diff = (curr_time - prev_time) / cv2.getTickFrequency()
+            if time_diff > 0:
+                fps = 1.0 / time_diff
+            prev_time = curr_time
+            cv2.putText(
+                frame_bgr, "FPS: {:.1f}".format(fps),
+                org=(20, 30),
+                fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+                fontScale=0.6, color=(0, 255, 255), thickness=2,
+            )
+
+        # ---- Threat Sidebar ----
+        sidebar_x = w - 180
+        cv2.rectangle(frame_bgr, (sidebar_x - 5, 5), (w - 5, 15 + 18 * min(len(scored_threats), 6)),
+                      color=(0, 0, 0), thickness=-1)
+        cv2.putText(
+            frame_bgr, "THREATS:", org=(sidebar_x, 18),
+            fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+            fontScale=0.4, color=(0, 255, 255), thickness=1,
+        )
+        for rank, t in enumerate(scored_threats[:5]):
+            tx = sidebar_x + 5
+            ty = 38 + rank * 18
+            bar_len = int(t["threat_score"] * 120)
+            bar_color = (
+                (0, 0, 255) if t["threat_score"] >= THREAT_DANGER_THRESHOLD
+                else (0, 200, 200)
+            )
+            cv2.rectangle(frame_bgr, (tx, ty - 10), (tx + bar_len, ty),
+                          color=bar_color, thickness=-1)
+            cv2.putText(
+                frame_bgr,
+                "{} T:{:.2f}".format(
+                    t["class_name"][:8], t["threat_score"]),
+                org=(tx + bar_len + 3, ty),
+                fontFace=cv2.FONT_HERSHEY_SIMPLEX,
+                fontScale=0.35, color=(200, 200, 200), thickness=1,
+            )
+
+        cv2.imshow("Obstacle Detection & Avoidance", frame_bgr)
+        frame_count += 1
+
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+    print("[INFO] Shutdown complete.")
+
+
+if __name__ == "__main__":
+    main()
