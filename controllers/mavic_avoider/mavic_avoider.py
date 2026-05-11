@@ -116,7 +116,11 @@ yolo_model, depth_pipe = load_models()
 print(f"[mavic_avoider] Loading YOLO-World ({WORLD_MODEL_NAME}) for look_for...")
 try:
     world_model = YOLOWorld(WORLD_MODEL_NAME)
-    print("[mavic_avoider] YOLO-World loaded.")
+    # Pin to CPU. The depth model owns the GPU on this 4GB card; letting
+    # ultralytics auto-select would put YOLO-World on cuda:0 too and OOM
+    # the moment both are warmed up.
+    world_model.to("cpu")
+    print("[mavic_avoider] YOLO-World loaded on CPU.")
 except Exception as _e:
     world_model = None
     print(f"[mavic_avoider] !! YOLO-World failed to load: {_e}\n"

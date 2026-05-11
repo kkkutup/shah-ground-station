@@ -23,12 +23,18 @@ Controls:
     Press 'q' to quit the application.
 """
 
+import os
+
+# Reduce CUDA allocator fragmentation on small (≤4GB) cards. Must be set
+# BEFORE torch is imported; setdefault keeps a caller-provided value intact.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import cv2
 import numpy as np
 import torch
 import threading
 import queue
-from ultralytics import YOLO
+from ultralytics import YOLOWorld
 from transformers import pipeline
 from PIL import Image
 
@@ -105,8 +111,29 @@ PATH_MAX_OFFSET_Y = 100.0
 # ---- Display ----
 SHOW_FPS = True
 WEBCAM_INDEX = 0
-YOLO_MODEL_NAME = "yolo11n.pt"
+
+# ---- Detection model ----
+# YOLO-World replaces YOLO11n: it's open-vocabulary, so we get the classes we
+# actually care about ("windmill", "tree", "pole") instead of COCO surrogates
+# ("umbrella", "stop sign"). The model runs on CPU because a 4GB GPU does not
+# have room for both Depth Anything V2 and YOLO once the desktop is loaded.
+YOLO_MODEL_NAME = "yolov8s-world.pt"
+YOLO_DEVICE = "cpu"
+# Vocabulary the detector is locked to at load time. Add classes here if the
+# environment grows (e.g. "drone", "car", "person" for mixed scenes).
+YOLO_CLASSES = [
+    "car", "truck", "bus", "person",
+    "windmill", "wind turbine",
+    "tree", "pole", "lamp post",
+    "building", "house", "wall",
+    "rock", "fence",
+]
+
 DEPTH_MODEL_NAME = "depth-anything/Depth-Anything-V2-Small-hf"
+# fp16 on the GPU roughly halves the depth model's VRAM footprint and is
+# enough to fit alongside other processes on a 4GB card. Falls back to fp32
+# on CPU if CUDA is unavailable.
+DEPTH_DTYPE = torch.float16 if torch.cuda.is_available() else torch.float32
 # ---- OSD (On-Screen Display) ----
 # Stick overlay circle radius (pixels).
 OSD_STICK_RADIUS = 55
@@ -138,17 +165,34 @@ STAB_D_GAIN = 0.12          # derivative damping gain
 # =============================================================================
 
 def load_models():
-    device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
-    print(f"[INFO] Loading YOLO11 model on {device_str}...")
-    yolo_model = YOLO(YOLO_MODEL_NAME)
-    yolo_model.to(device_str)
+    # YOLO-World on CPU. set_classes() bakes a text-prompt vocabulary into
+    # the model so result.boxes.cls indexes into YOLO_CLASSES directly —
+    # the predict() return then carries the labels we asked for, not COCO.
+    print(f"[INFO] Loading YOLO-World ({YOLO_MODEL_NAME}) on {YOLO_DEVICE}...")
+    yolo_model = YOLOWorld(YOLO_MODEL_NAME)
+    yolo_model.set_classes(YOLO_CLASSES)
+    yolo_model.to(YOLO_DEVICE)
 
-    print(f"[INFO] Loading Depth Anything V2 model on {device_str}...")
-    depth_pipe = pipeline(
-        task="depth-estimation",
-        model=DEPTH_MODEL_NAME,
-        device=0 if torch.cuda.is_available() else -1,
-    )
+    depth_device_id = 0 if torch.cuda.is_available() else -1
+    depth_device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+    print(f"[INFO] Loading Depth Anything V2 on {depth_device_str} "
+          f"(dtype={DEPTH_DTYPE})...")
+    # `dtype` is the newer transformers kwarg; older versions only accept
+    # `torch_dtype`. Try the new one first and fall back.
+    try:
+        depth_pipe = pipeline(
+            task="depth-estimation",
+            model=DEPTH_MODEL_NAME,
+            device=depth_device_id,
+            dtype=DEPTH_DTYPE,
+        )
+    except TypeError:
+        depth_pipe = pipeline(
+            task="depth-estimation",
+            model=DEPTH_MODEL_NAME,
+            device=depth_device_id,
+            torch_dtype=DEPTH_DTYPE,
+        )
 
     print("[INFO] Models loaded successfully.")
     return yolo_model, depth_pipe
@@ -736,8 +780,7 @@ def main():
         # =====================================
         # YOLO DETECTION (every frame)
         # =====================================
-        results = yolo_model(frame_rgb, verbose=False, conf=YOLO_CONFIDENCE,
-                             device="cuda:0" if torch.cuda.is_available() else "cpu")
+        results = yolo_model(frame_rgb, verbose=False, conf=YOLO_CONFIDENCE)
         result = results[0]
 
         detections = []

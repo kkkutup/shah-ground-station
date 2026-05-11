@@ -217,9 +217,10 @@ while robot.step(TIME_STEP) != -1:
     # ------------------------------------------------------------------
     # 4. YOLO detection
     # ------------------------------------------------------------------
-    device_arg = "cuda:0" if torch.cuda.is_available() else "cpu"
-    results    = yolo_model(frame_rgb, verbose=False,
-                            conf=YOLO_CONFIDENCE, device=device_arg)
+    # No device= here: yolo_model is pinned to CPU by load_models() so the
+    # depth model has the GPU to itself. Overriding device per-call would
+    # silently move the YOLO weights and re-OOM the card.
+    results    = yolo_model(frame_rgb, verbose=False, conf=YOLO_CONFIDENCE)
     result     = results[0]
 
     detections = []
