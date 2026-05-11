@@ -45,7 +45,10 @@ DEPTH_THRESHOLD = 50.0   # uint8: values BELOW this ignored (too far)
 DEPTH_SCALE = 0.25        # 160x120 input → ~35ms GPU
 
 # ---- YOLO ----
-YOLO_CONFIDENCE = 0.15
+# Bumped from 0.15 → 0.40 to suppress the wave of hallucinated detections
+# YOLO11-nano produces on outdoor / synthetic scenes (windmills get classified
+# as "umbrella", manor walls as "stop sign", etc.).
+YOLO_CONFIDENCE = 0.40
 
 # ---- Depth Sampling ----
 DEPTH_SAMPLE_RADIUS = 6   # median filter region around centroid
@@ -70,7 +73,8 @@ THREAT_W_SIZE      = 0.10
 THREAT_W_HEADON    = 0.30
 THREAT_W_AGE       = 0.10
 # Objects with threat score above this are considered "dangerous".
-THREAT_DANGER_THRESHOLD = 0.30
+# Lowered from 0.30 → 0.20 so distant detections still trigger an evasion.
+THREAT_DANGER_THRESHOLD = 0.20
 
 # ---- Finite State Machine ----
 # The drone operates in one of these states:
@@ -83,10 +87,13 @@ THREAT_DANGER_THRESHOLD = 0.30
 
 # How many consecutive frames the primary threat must exceed the danger
 # threshold before entering an avoidance state.
-FSM_ENGAGE_FRAMES = 3
+# Lowered from 3 → 2 so the drone commits to a dodge faster.
+FSM_ENGAGE_FRAMES = 2
 # How many frames to STAY in an avoidance state AFTER the threat drops
 # below threshold.  Prevents oscillation.
-FSM_HYSTERESIS_FRAMES = 8
+# Bumped from 8 → 24: with yaw-based avoidance, the drone needs more time
+# to actually rotate past the obstacle before resuming the cruise heading.
+FSM_HYSTERESIS_FRAMES = 24
 # How close (uint8 depth value) an obstacle must be to trigger EMERGENCY_STOP.
 FSM_EMERGENCY_CLOSENESS = 220   # ~86% closeness
 
@@ -100,6 +107,30 @@ SHOW_FPS = True
 WEBCAM_INDEX = 0
 YOLO_MODEL_NAME = "yolo11n.pt"
 DEPTH_MODEL_NAME = "depth-anything/Depth-Anything-V2-Small-hf"
+# ---- OSD (On-Screen Display) ----
+# Stick overlay circle radius (pixels).
+OSD_STICK_RADIUS = 55
+# Margin from frame edge to stick centre.
+OSD_STICK_MARGIN = 80
+# Background opacity (0-1, where 1 = fully opaque).
+OSD_BG_ALPHA = 0.35
+# Compass tape height (pixels).
+OSD_COMPASS_HEIGHT = 36
+# Compass tape width (full frame or less).
+OSD_COMPASS_WIDTH_FRAC = 1.0
+
+# ---- Artificial Horizon ----
+HORIZON_WIDTH = 140
+HORIZON_HEIGHT = 80
+HORIZON_MAX_ROLL_DEG = 30.0
+HORIZON_MAX_PITCH_DEG = 20.0
+
+# ---- Hover Micro-Adjustments (simulated wind + PD stabilizer) ----
+WIND_CHANGE_INTERVAL = 35
+WIND_MAX_FORCE = 12.0       # degrees of tilt from wind (stronger gusts)
+WIND_SMOOTH_FACTOR = 0.03   # lerp factor toward wind target
+STAB_P_GAIN = 0.35          # proportional correction gain (strong centering)
+STAB_D_GAIN = 0.12          # derivative damping gain
 
 
 # =============================================================================
@@ -223,12 +254,22 @@ def score_threats(tracked_objects, frame_width, frame_height, frame_count):
 
         track_age = min((frame_count - t["age"]) / 30.0, 1.0)
 
+        # Size term: previously `box_area_frac * 100`, which let a single big
+        # bounding box (e.g. 25% of frame) contribute 2.5+ to the score and
+        # drown out everything else. Now saturates at 1.0 when the box covers
+        # 10% of the frame, so size never dominates closeness/head-on geometry.
+        size_factor = min(box_area_frac * 10.0, 1.0)
+
         threat = (
             THREAT_W_CLOSENESS * closeness +
-            THREAT_W_SIZE      * box_area_frac * 100.0 +
+            THREAT_W_SIZE      * size_factor +
             THREAT_W_HEADON    * headon +
             THREAT_W_AGE       * track_age
         )
+        # Hard cap: each component is in [0,1] and weights sum to 1, so the
+        # raw threat is in [0,1]. Clamp defensively in case future changes
+        # break that invariant.
+        threat = min(threat, 1.0)
 
         scored.append({
             **t,
@@ -298,7 +339,10 @@ def fsm_update(current_state, danger_counter, clear_counter,
         clear_counter += 1
 
     if current_state == "CRUISE":
-        if danger_counter >= FSM_ENGAGE_FRAMES:
+        # Need both: enough danger frames AND a current threat to evade.
+        # primary_threat can be None on a frame where YOLO blinks out, even
+        # though danger_counter is still high from prior frames.
+        if danger_counter >= FSM_ENGAGE_FRAMES and primary_threat is not None:
             px, py = primary_threat["centroid_x"], primary_threat["centroid_y"]
             dx = px - cx
 
@@ -456,7 +500,157 @@ def trace_avoidance_path(w, h, avoidance_x, avoidance_y):
 
 
 # =============================================================================
-# 7. MAIN LOOP
+# 7. OSD DRAWING FUNCTIONS
+# =============================================================================
+
+def _draw_transparent_rect(frame, x1, y1, x2, y2, color, alpha):
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), color, -1)
+    cv2.addWeighted(overlay, alpha, frame, 1.0 - alpha, 0, frame)
+
+
+def draw_stick_overlay(frame, cx, cy, x_val, y_val, label):
+    r = OSD_STICK_RADIUS
+    x1, y1 = cx - r - 8, cy - r - 8
+    x2, y2 = cx + r + 8, cy + r + 8
+
+    _draw_transparent_rect(frame, x1, y1, x2, y2, (0, 0, 0), OSD_BG_ALPHA)
+    cv2.circle(frame, (cx, cy), r, (80, 80, 80), 2, cv2.LINE_AA)
+
+    # Crosshair
+    cv2.line(frame, (cx - r, cy), (cx + r, cy), (60, 60, 60), 1, cv2.LINE_AA)
+    cv2.line(frame, (cx, cy - r), (cx, cy + r), (60, 60, 60), 1, cv2.LINE_AA)
+
+    # Dot: x = right/left, y = screen-Y-flipped
+    dx = int(np.clip(x_val, -1.0, 1.0) * r * 0.8)
+    dy = int(-np.clip(y_val, -1.0, 1.0) * r * 0.8)
+    cv2.circle(frame, (cx + dx, cy + dy), 8, (0, 255, 255), -1, cv2.LINE_AA)
+    cv2.circle(frame, (cx + dx, cy + dy), 8, (0, 180, 180), 2, cv2.LINE_AA)
+
+    cv2.putText(frame, label, (cx - 8, cy + r + 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
+
+
+def draw_compass(frame, heading_deg):
+    h, w = frame.shape[:2]
+    tape_y = 2
+    tape_h = OSD_COMPASS_HEIGHT
+    tape_w = int(w * OSD_COMPASS_WIDTH_FRAC)
+
+    _draw_transparent_rect(frame, 0, tape_y, tape_w, tape_y + tape_h,
+                           (0, 0, 0), OSD_BG_ALPHA)
+
+    cx = w // 2
+    tri_pts = np.array([[cx, tape_y + tape_h - 2],
+                         [cx - 6, tape_y + tape_h + 8],
+                         [cx + 6, tape_y + tape_h + 8]], np.int32)
+    cv2.fillPoly(frame, [tri_pts], (0, 255, 255))
+
+    cardinal = {0: "N", 45: "NE", 90: "E", 135: "SE", 180: "S",
+                225: "SW", 270: "W", 315: "NW", 360: "N"}
+    pixels_per_deg = tape_w / 120.0
+
+    for deg, name in cardinal.items():
+        rel = (deg - heading_deg + 360 + 180) % 360 - 180
+        px = int(cx + rel * pixels_per_deg)
+        if 30 < px < w - 30:
+            tick_h = 12 if deg % 90 == 0 else 8 if deg % 45 == 0 else 4
+            cv2.line(frame, (px, tape_y + tape_h - tick_h),
+                     (px, tape_y + tape_h), (200, 200, 200), 1, cv2.LINE_AA)
+            cv2.putText(frame, name, (px - 12, tape_y + tape_h - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1, cv2.LINE_AA)
+
+    hdg_text = f"{int(heading_deg) % 360:03d}"
+    cv2.putText(frame, hdg_text, (cx - 22, tape_y + 14),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2, cv2.LINE_AA)
+
+
+def draw_artificial_horizon(frame, cx, cy, roll_deg, pitch_deg):
+    hw = HORIZON_WIDTH // 2
+    hh = HORIZON_HEIGHT // 2
+    x1, y1 = cx - hw, cy - hh
+    x2, y2 = cx + hw, cy + hh
+
+    cv2.rectangle(frame, (x1 - 2, y1 - 2), (x2 + 2, y2 + 2), (20, 20, 20), -1)
+
+    pitch_offset = int(np.clip(pitch_deg / HORIZON_MAX_PITCH_DEG * hh, -hh, hh))
+    horizon_y = cy + pitch_offset
+    angle_rad = np.radians(roll_deg)
+
+    half_line = int(hw * 1.5)
+    line_dx = int(half_line * np.cos(angle_rad))
+    line_dy = int(half_line * np.sin(angle_rad))
+    hx1, hy1 = cx - line_dx, horizon_y - line_dy
+    hx2, hy2 = cx + line_dx, horizon_y + line_dy
+
+    mask = np.zeros((frame.shape[0], frame.shape[1]), dtype=np.uint8)
+    cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+
+    overlay = frame.copy()
+    sky_pts = np.array([[x1, y1], [x2, y1], [hx2, hy2], [hx1, hy1]], np.int32)
+    cv2.fillPoly(overlay, [sky_pts], (80, 120, 180))
+    ground_pts = np.array([[hx1, hy1], [hx2, hy2], [x2, y2], [x1, y2]], np.int32)
+    cv2.fillPoly(overlay, [ground_pts], (60, 80, 40))
+    frame[:] = np.where(mask[:, :, None] == 255, overlay, frame)
+
+    cv2.line(frame, (hx1, hy1), (hx2, hy2), (255, 255, 255), 2, cv2.LINE_AA)
+
+    # Tick marks on horizon line
+    tick_spacing = hw // 4
+    for i in range(-4, 5):
+        if i == 0:
+            continue
+        tx = cx + int(i * tick_spacing * np.cos(angle_rad))
+        ty = horizon_y + int(i * tick_spacing * np.sin(angle_rad))
+        if x1 <= tx <= x2 and y1 <= ty <= y2:
+            tick_len = 5 if i % 2 == 0 else 3
+            cv2.line(frame,
+                     (tx - int(tick_len * np.sin(angle_rad)),
+                      ty + int(tick_len * np.cos(angle_rad))),
+                     (tx + int(tick_len * np.sin(angle_rad)),
+                      ty - int(tick_len * np.cos(angle_rad))),
+                     (255, 255, 255), 1, cv2.LINE_AA)
+
+    cv2.drawMarker(frame, (cx, cy), (0, 255, 0),
+                   cv2.MARKER_CROSS, 12, 2, cv2.LINE_AA)
+    cv2.rectangle(frame, (x1 - 1, y1 - 1), (x2 + 1, y2 + 1),
+                  (100, 100, 100), 1, cv2.LINE_AA)
+
+    cv2.putText(frame, f"R:{roll_deg:+.0f}", (x1, y2 + 14),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 200, 200), 1, cv2.LINE_AA)
+    cv2.putText(frame, f"P:{pitch_deg:+.0f}", (cx - 16, y2 + 14),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 200, 200), 1, cv2.LINE_AA)
+
+
+# =============================================================================
+# 8. HOVER MICRO-ADJUSTMENTS (simulated wind + PD stabilizer)
+# =============================================================================
+
+def init_wind_state():
+    return {
+        "target_roll": 0.0,
+        "target_pitch": 0.0,
+        "wind_roll": 0.0,
+        "wind_pitch": 0.0,
+        "prev_err_roll": 0.0,
+        "prev_err_pitch": 0.0,
+        "change_counter": 0,
+    }
+
+
+def update_wind_stabilizer(ws):
+    ws["change_counter"] += 1
+    if ws["change_counter"] >= WIND_CHANGE_INTERVAL:
+        ws["change_counter"] = 0
+        ws["target_roll"] = np.random.uniform(-WIND_MAX_FORCE, WIND_MAX_FORCE)
+        ws["target_pitch"] = np.random.uniform(-WIND_MAX_FORCE * 0.5,
+                                                WIND_MAX_FORCE * 0.5)
+    ws["wind_roll"] += (ws["target_roll"] - ws["wind_roll"]) * WIND_SMOOTH_FACTOR
+    ws["wind_pitch"] += (ws["target_pitch"] - ws["wind_pitch"]) * WIND_SMOOTH_FACTOR
+
+
+# =============================================================================
+# 9. MAIN LOOP
 # =============================================================================
 
 def main():
@@ -482,6 +676,9 @@ def main():
     fsm_danger_counter = 0
     fsm_clear_counter = 0
     fsm_reason = "Initialising"
+
+    # Wind/hover micro-adjustment state.
+    wind_state = init_wind_state()
 
     print("[INFO] Starting video loop. Press 'q' to exit.")
 
@@ -553,8 +750,8 @@ def main():
                 cx_frame = (x1 + x2) / 2.0
                 cy_frame = (y1 + y2) / 2.0
 
-                cx_depth = int((cx_frame / sw) * dw)
-                cy_depth = int((cy_frame / sh) * dh)
+                cx_depth = int((cx_frame / w) * dw)
+                cy_depth = int((cy_frame / h) * dh)
                 cx_depth = np.clip(cx_depth, 0, dw - 1)
                 cy_depth = np.clip(cy_depth, 0, dh - 1)
 
@@ -812,6 +1009,66 @@ def main():
                 fontFace=cv2.FONT_HERSHEY_SIMPLEX,
                 fontScale=0.35, color=(200, 200, 200), thickness=1,
             )
+
+        # ---- OSD: Artificial Horizon ----
+        # Horizon shows the drone's current attitude (tilted by wind/avoidance)
+        # with a strong PD stabilizer always pulling it back to level.
+        if is_avoiding:
+            # During avoidance, the avoidance vector overrides wind as the "disturbance"
+            disturbance_roll = biased_x * HORIZON_MAX_ROLL_DEG
+            disturbance_pitch = biased_y * HORIZON_MAX_PITCH_DEG
+            # Wind still contributes slightly during avoidance
+            wind_state["wind_roll"] += (disturbance_roll - wind_state["wind_roll"]) * 0.15
+            wind_state["wind_pitch"] += (disturbance_pitch - wind_state["wind_pitch"]) * 0.15
+        else:
+            update_wind_stabilizer(wind_state)
+
+        # PD stabilizer always runs — corrects toward level (0, 0)
+        err_roll = -wind_state["wind_roll"]
+        err_pitch = -wind_state["wind_pitch"]
+        d_roll = err_roll - wind_state["prev_err_roll"]
+        d_pitch = err_pitch - wind_state["prev_err_pitch"]
+        wind_state["prev_err_roll"] = err_roll
+        wind_state["prev_err_pitch"] = err_pitch
+        stab_roll = STAB_P_GAIN * err_roll + STAB_D_GAIN * d_roll
+        stab_pitch = STAB_P_GAIN * err_pitch + STAB_D_GAIN * d_pitch
+        net_roll_deg = wind_state["wind_roll"] + stab_roll
+        net_pitch_deg = wind_state["wind_pitch"] + stab_pitch
+
+        draw_artificial_horizon(frame_bgr, w // 2, 60,
+                                wind_state["wind_roll"], net_pitch_deg)
+
+        # ---- OSD: Stick Overlays ----
+        # Right stick directly reflects the avoidance vector when avoiding,
+        # otherwise shows the PD correction effort.
+        if is_avoiding:
+            stick_roll = np.clip(biased_x, -1.0, 1.0)
+            stick_pitch = np.clip(biased_y, -1.0, 1.0)
+        else:
+            stick_roll = np.clip(stab_roll / HORIZON_MAX_ROLL_DEG, -1.0, 1.0)
+            stick_pitch = np.clip(stab_pitch / HORIZON_MAX_PITCH_DEG, -1.0, 1.0)
+
+        stick_throttle = abs(stick_pitch)
+        ls_yaw = 0.0
+        if fsm_state == "AVOID_LEFT":
+            ls_yaw = -1.0
+        elif fsm_state == "AVOID_RIGHT":
+            ls_yaw = 1.0
+        if not is_avoiding and abs(wind_state["wind_roll"]) > 2.0:
+            ls_yaw = np.clip(wind_state["wind_roll"] / WIND_MAX_FORCE * 0.3, -0.3, 0.3)
+
+        margin = OSD_STICK_MARGIN
+        draw_stick_overlay(frame_bgr, margin, h - margin,
+                           ls_yaw, stick_throttle, "L")
+        draw_stick_overlay(frame_bgr, w - margin, h - margin,
+                           stick_roll, stick_pitch, "R")
+
+        # ---- OSD: Compass ----
+        if is_avoiding:
+            heading_deg = np.degrees(np.arctan2(biased_x, 1.0)) % 360.0
+        else:
+            heading_deg = (ls_yaw * 15.0) % 360.0
+        draw_compass(frame_bgr, heading_deg)
 
         cv2.imshow("Obstacle Detection & Avoidance", frame_bgr)
         frame_count += 1

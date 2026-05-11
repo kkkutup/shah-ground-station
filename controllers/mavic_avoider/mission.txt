@@ -1,0 +1,13 @@
+# Mavic Avoider — phase 1 default mission.
+# One JSON command per line. Lines starting with '#' are ignored.
+# Loaded eagerly at controller startup; live commands from
+# /tmp/mavic_commands.jsonl (typed in the viewer) are appended afterwards.
+
+{"verb": "takeoff", "args": {"altitude": 3.0}}
+{"verb": "hold",    "args": {"seconds": 2}}
+{"verb": "forward", "args": {"seconds": 8}}
+{"verb": "turn",    "args": {"degrees": 90}}
+{"verb": "forward", "args": {"seconds": 5}}
+{"verb": "turn",    "args": {"degrees": -90}}
+{"verb": "forward", "args": {"seconds": 5}}
+{"verb": "land"}
