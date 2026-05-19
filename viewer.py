@@ -57,15 +57,17 @@ LM Studio config via env: LM_STUDIO_URL, LM_STUDIO_MODEL, LM_STUDIO_TIMEOUT.
         /describe the obstacle ahead
 """
 
-import base64
 import json
 import os
 import threading
 import tkinter as tk
 from tkinter import ttk
-from urllib import request, error as urlerror
+from typing import Optional
 
 from PIL import Image, ImageTk
+
+import llm_backend
+from vlm_pilot import VlmPilot
 
 VIEW_PATH      = "/tmp/mavic_view.png"
 RAW_VIEW_PATH  = "/tmp/mavic_raw.png"        # clean camera frame for the VLM
@@ -73,11 +75,6 @@ COMMANDS_PATH  = "/tmp/mavic_commands.jsonl"
 REFRESH_MS     = 33                  # ~30 FPS
 INITIAL_ZOOM   = 2.0                 # camera is 400x240; 2x = 800x480 default
 STALE_AFTER_S  = 2.0                 # status bar turns red after this with no new frame
-
-# ---- LM Studio planner (override via env vars) ----
-LM_STUDIO_URL   = os.environ.get("LM_STUDIO_URL",   "http://127.0.0.1:1234/v1/chat/completions")
-LM_STUDIO_MODEL = os.environ.get("LM_STUDIO_MODEL", "smolvlm2-2.2b-instruct")
-LLM_TIMEOUT_S   = float(os.environ.get("LM_STUDIO_TIMEOUT", "15"))
 
 
 # ---------------------------------------------------------------------------
@@ -139,133 +136,14 @@ def parse_shorthand(text):
 
 
 # ---------------------------------------------------------------------------
-# LM Studio planner — natural language → command JSON
+# LLM helpers
 # ---------------------------------------------------------------------------
+# Backend selection (nano-gpt cloud vs LM Studio local) lives in llm_backend.py
+# and is controlled by the LLM_BACKEND env var. We only re-export the calls
+# the viewer threads use.
 
-PLANNER_SYSTEM_PROMPT = """\
-You are the planning module of a Mavic 2 Pro drone autopilot.
-Convert one natural-language operator command into ONE JSON action object.
-
-Available verbs (output exactly one):
-  {"verb": "takeoff", "args": {"altitude": <meters, default 2.0>}}
-  {"verb": "hold",    "args": {"seconds": <optional float>}}
-  {"verb": "forward", "args": {"seconds": <float>, "speed": <0..1, default 1.0>}}
-  {"verb": "turn",    "args": {"degrees": <float>}}
-       SIGN CONVENTION FOR turn:
-         LEFT / counter-clockwise / port  =>  POSITIVE degrees
-         RIGHT / clockwise / starboard    =>  NEGATIVE degrees
-       This is non-negotiable. "turn left 90" MUST output degrees: 90 (positive).
-       "turn right 90" MUST output degrees: -90 (negative).
-  {"verb": "climb",   "args": {"delta": <float meters; positive = up>}}
-  {"verb": "land",    "args": {}}
-  {"verb": "abort",   "args": {}}
-  {"verb": "look_for","args": {"description": "<short noun phrase>", "timeout": <float seconds, default 60>}}
-       Drone visually searches for the described object using YOLO-World,
-       then approaches it. Use for "find / look for / approach / fly to" requests.
-       Description should be 1-3 words: "red car", "tree", "person", "windmill".
-
-Add "priority": "force" ONLY if the operator uses words like FORCE, EMERGENCY,
-NOW, URGENT, IMMEDIATELY — they want to override safety. Default is "normal".
-
-Output ONLY a single JSON object. No prose, no markdown, no code fences.
-
-Examples:
-  Input: take off to 5 meters
-  Output: {"verb": "takeoff", "args": {"altitude": 5.0}}
-
-  Input: fly forward for ten seconds
-  Output: {"verb": "forward", "args": {"seconds": 10.0}}
-
-  Input: go forward slowly for 8 seconds
-  Output: {"verb": "forward", "args": {"seconds": 8.0, "speed": 0.4}}
-
-  Input: turn left 90
-  Output: {"verb": "turn", "args": {"degrees": 90.0}}
-
-  Input: turn right 90
-  Output: {"verb": "turn", "args": {"degrees": -90.0}}
-
-  Input: rotate 30 degrees to the left
-  Output: {"verb": "turn", "args": {"degrees": 30.0}}
-
-  Input: spin right 45
-  Output: {"verb": "turn", "args": {"degrees": -45.0}}
-
-  Input: yaw counter-clockwise 180
-  Output: {"verb": "turn", "args": {"degrees": 180.0}}
-
-  Input: yaw clockwise 60
-  Output: {"verb": "turn", "args": {"degrees": -60.0}}
-
-  Input: climb up 2 meters
-  Output: {"verb": "climb", "args": {"delta": 2.0}}
-
-  Input: descend 1 meter
-  Output: {"verb": "climb", "args": {"delta": -1.0}}
-
-  Input: hover for 3 seconds
-  Output: {"verb": "hold", "args": {"seconds": 3.0}}
-
-  Input: hold position
-  Output: {"verb": "hold", "args": {}}
-
-  Input: stop everything
-  Output: {"verb": "abort", "args": {}}
-
-  Input: land
-  Output: {"verb": "land", "args": {}}
-
-  Input: EMERGENCY land now
-  Output: {"verb": "land", "args": {}, "priority": "force"}
-
-  Input: find a red car
-  Output: {"verb": "look_for", "args": {"description": "red car"}}
-
-  Input: fly toward the windmill
-  Output: {"verb": "look_for", "args": {"description": "windmill"}}
-
-  Input: approach the nearest tree
-  Output: {"verb": "look_for", "args": {"description": "tree"}}
-
-  Input: look for a person, give up after 30 seconds
-  Output: {"verb": "look_for", "args": {"description": "person", "timeout": 30}}
-"""
-
-
-def _extract_json(s):
-    """LLMs love wrapping JSON in code fences or prose. Find the first
-    balanced {...} substring and return the parsed dict."""
-    s = s.strip()
-    if s.startswith("```"):
-        # strip first fence line and any trailing ``` lines
-        lines = s.split("\n")
-        body = [ln for ln in lines[1:] if not ln.strip().startswith("```")]
-        s = "\n".join(body).strip()
-    start = s.find("{")
-    if start < 0:
-        raise ValueError(f"no JSON object in response: {s[:120]!r}")
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(s)):
-        c = s[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            continue
-        if c == '"':
-            in_str = True
-        elif c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                return json.loads(s[start:i + 1])
-    raise ValueError(f"unterminated JSON in response: {s[:120]!r}")
+call_planner = llm_backend.call_planner
+call_vlm     = llm_backend.call_vlm
 
 
 _LEFT_KEYS  = ("left",  "counter-clockwise", "counterclockwise", "ccw", "port",  "anti-clockwise", "anticlockwise")
@@ -273,10 +151,13 @@ _RIGHT_KEYS = ("right", "clockwise",         "cw",                "starboard")
 
 
 def fix_directional_sign(obj, text):
-    """Post-process the LLM's command: if the original text names a direction,
-    override the LLM's sign deterministically. SmolVLM2-2.2B mis-signs ~half
-    the time even with explicit examples, so we trust it for verb + magnitude
-    and impose the sign ourselves whenever direction words are present."""
+    """Override the planner's sign when the original text names a direction.
+
+    Originally a SmolVLM2 workaround — that 2.2B model mis-signed turns roughly
+    half the time. Bigger frontier models (Claude Sonnet 4.6) get it right, but
+    we keep the override on: it's cheap, deterministic, and the cost of a
+    wrong-direction turn during real flight is much higher than the cost of
+    one extra string check."""
     if not isinstance(obj, dict):
         return obj
     verb = obj.get("verb")
@@ -320,82 +201,23 @@ def fix_directional_sign(obj, text):
 
 
 # ---------------------------------------------------------------------------
-# VLM visual queries — "/" prefix in the entry box
-# ---------------------------------------------------------------------------
-
-VLM_VISUAL_PROMPT = """\
-You are looking through the front camera of a Mavic 2 Pro drone in flight.
-Answer the user's question about what you see in 1-3 short sentences.
-If asked about specific objects (e.g. "is there a car?"), answer yes/no
-and describe rough location in the image: LEFT, CENTER, or RIGHT, and
-NEAR / MID / FAR based on apparent size. Be factual; do not invent things
-that are not visible.
-"""
-
-
-def call_vlm(text, image_bytes):
-    """Send a multimodal (text + image) message to SmolVLM2 on LM Studio.
-    Returns the raw text response (NOT JSON-parsed)."""
-    b64 = base64.b64encode(image_bytes).decode("ascii")
-    payload = {
-        "model": LM_STUDIO_MODEL,
-        "messages": [
-            {"role": "system", "content": VLM_VISUAL_PROMPT},
-            {"role": "user", "content": [
-                {"type": "text", "text": text},
-                {"type": "image_url",
-                 "image_url": {"url": f"data:image/png;base64,{b64}"}},
-            ]},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 300,
-    }
-    body = json.dumps(payload).encode()
-    req = request.Request(
-        LM_STUDIO_URL, data=body,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with request.urlopen(req, timeout=LLM_TIMEOUT_S * 2) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urlerror.URLError as e:
-        raise RuntimeError(f"LM Studio unreachable at {LM_STUDIO_URL}: {e.reason}")
-    return data["choices"][0]["message"]["content"].strip()
-
-
-def call_planner(text):
-    """Synchronous call to LM Studio. Returns a Command-shaped dict or raises."""
-    payload = {
-        "model": LM_STUDIO_MODEL,
-        "messages": [
-            {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
-            {"role": "user",   "content": text},
-        ],
-        "temperature": 0.1,
-        "max_tokens": 200,
-    }
-    body = json.dumps(payload).encode()
-    req = request.Request(
-        LM_STUDIO_URL, data=body,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with request.urlopen(req, timeout=LLM_TIMEOUT_S) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urlerror.URLError as e:
-        raise RuntimeError(f"LM Studio unreachable at {LM_STUDIO_URL}: {e.reason}")
-    raw = data["choices"][0]["message"]["content"]
-    return _extract_json(raw)
-
-
-# ---------------------------------------------------------------------------
 # Viewer
 # ---------------------------------------------------------------------------
 
 class Viewer:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("Mavic Avoider — Live View + Console")
+        # Window title carries the active LLM backend so the operator can see
+        # at a glance whether the planner is using the cloud or the local box.
+        # Resolved lazily (and tolerated to fail) so the viewer still launches
+        # if NANO_GPT_API_KEY is missing — they can still send shorthand and
+        # JSON commands, just not natural language or VLM queries.
+        try:
+            backend = llm_backend.active_backend()
+            backend_label = f"{backend.name} · {backend.planner_model}"
+        except Exception as e:
+            backend_label = f"LLM backend unavailable ({e})"
+        self.root.title(f"Mavic Avoider — Live View + Console  [{backend_label}]")
         self.root.configure(bg="#111")
         self.root.geometry("820x600")
 
@@ -423,9 +245,10 @@ class Viewer:
         # full instead of being clipped at the right edge.
         self.cmd_status = tk.Label(
             self.root,
-            text=("type a command — JSON / shorthand / natural language. "
-                  "Prefix with `/` to ASK the VLM about the camera view. "
-                  "e.g.  takeoff 3  |  fly forward 8s  |  /what do you see?"),
+            text=("commands: shorthand / JSON / natural language. "
+                  "`/<q>` asks the VLM. `pilot <goal>` engages autonomous mode "
+                  "(stop with `pilot stop`, inspect with `pilot status`). "
+                  "e.g.  takeoff 3  |  pilot circle the house  |  /what do you see?"),
             bg="#111", fg="#666",
             wraplength=800, justify="left", anchor="w")
         self.cmd_status.pack(fill=tk.X)
@@ -444,6 +267,11 @@ class Viewer:
             padx=6, pady=4)
         self.vlm_text.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4, pady=2)
         self._vlm_log("(no visual queries yet — type `/what do you see?` to ask)\n")
+
+        # VLM pilot — None when not engaged, populated while flying autonomous.
+        # Lifecycle is owned here so the viewer can stop it on window close.
+        self.pilot: Optional[VlmPilot] = None
+        self._pilot_last_tick_shown = -1
 
         self.zoom = INITIAL_ZOOM
         self.fullscreen = False
@@ -502,9 +330,10 @@ class Viewer:
 
     # ---- command pipeline -------------------------------------------------
     #   Layer 0: '/' prefix         → visual query to the VLM (no command issued)
+    #   Layer 0b: 'pilot ...'       → start/stop/status of the VLM pilot loop
     #   Layer 1: raw JSON           (starts with '{')
     #   Layer 2: shorthand          (`forward 5`, `turn 90`, ...)
-    #   Layer 3: LLM planner        (anything else → SmolVLM2 → JSON)
+    #   Layer 3: LLM planner        (anything else → backend → JSON)
     # The first layer that succeeds short-circuits.
 
     def on_command(self, _event):
@@ -520,6 +349,17 @@ class Viewer:
             threading.Thread(
                 target=self._vlm_worker, args=(question,), daemon=True,
             ).start()
+            return
+
+        # Layer 0b: VLM pilot — owns the autonomous-navigation toggle.
+        #   pilot <goal>      → start the loop with that mission
+        #   pilot stop        → halt the loop
+        #   pilot status      → dump latest tick into the VLM panel
+        # The pilot writes verbs to COMMANDS_PATH (the same file this UI uses),
+        # so once it's running you can still type verbs to override.
+        if raw.lower().startswith("pilot"):
+            self._handle_pilot_command(raw)
+            self.entry.delete(0, tk.END)
             return
 
         # Layer 1: raw JSON
@@ -608,6 +448,94 @@ class Viewer:
         self.entry.delete(0, tk.END)
         self.entry.focus_set()
 
+    # ---- VLM pilot lifecycle ---------------------------------------------
+
+    def _handle_pilot_command(self, raw: str) -> None:
+        """Parse `pilot <goal>` / `pilot stop` / `pilot status` and act."""
+        parts = raw.split(None, 1)
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if rest.lower() == "stop":
+            if self.pilot and self.pilot.is_running():
+                self.pilot.stop()
+                self.set_cmd_status("pilot stopping…", "#fa0")
+                self._vlm_log("\n[pilot] stop requested\n")
+            else:
+                self.set_cmd_status("pilot is not running", "#888")
+            return
+
+        if rest.lower() == "status":
+            self._dump_pilot_status_to_panel()
+            return
+
+        # Anything else: treat as a goal and start a fresh pilot.
+        if not rest:
+            self.set_cmd_status(
+                "pilot needs a goal — e.g.  pilot circle the house",
+                "#f55")
+            return
+
+        if self.pilot and self.pilot.is_running():
+            self.set_cmd_status(
+                "pilot already running — send `pilot stop` first", "#fa0")
+            return
+
+        try:
+            self.pilot = VlmPilot(goal=rest)
+            self.pilot.start()
+        except Exception as e:
+            self.set_cmd_status(f"pilot failed to start: {e}", "#f55")
+            return
+
+        self.set_cmd_status(f"[pilot] ENGAGED — goal: {rest[:80]}", "#0f0")
+        self._vlm_log(f"\n[pilot] ENGAGED — goal: {rest}\n")
+        self._pilot_last_tick_shown = -1   # force first tick display
+
+    def _dump_pilot_status_to_panel(self) -> None:
+        if not self.pilot:
+            self.set_cmd_status("no pilot session yet", "#888")
+            return
+        s = self.pilot.status()
+        running = "RUNNING" if self.pilot.is_running() else "STOPPED"
+        if s.done:
+            running = "DONE"
+        lines = [
+            f"\n[pilot status] {running}  tick {s.tick}",
+            f"  verb       : {s.last_verb} {s.last_args}",
+            f"  scene      : {s.last_scene}",
+            f"  plan_step  : {s.last_plan_step}",
+            f"  memory_note: {s.last_note}",
+        ]
+        if s.last_error:
+            lines.append(f"  LAST ERROR : {s.last_error}")
+        self._vlm_log("\n".join(lines) + "\n")
+        self.set_cmd_status(f"[pilot] {running} — see panel", "#0ff")
+
+    def _poll_pilot_status(self) -> None:
+        """Called from refresh(). If the pilot has produced a new tick since
+        we last showed one, append its decision to the VLM panel so the
+        operator sees pilot activity live."""
+        if not self.pilot:
+            return
+        s = self.pilot.status()
+        if s.tick == self._pilot_last_tick_shown:
+            return
+        self._pilot_last_tick_shown = s.tick
+        if s.tick == 0:
+            return  # not yet ticked
+        if s.last_error:
+            self._vlm_log(f"\n[pilot t{s.tick}] ERROR: {s.last_error}\n")
+            return
+        self._vlm_log(
+            f"\n[pilot t{s.tick}] {s.last_verb} {s.last_args}\n"
+            f"   scene: {s.last_scene}\n"
+            f"   plan : {s.last_plan_step}\n"
+        )
+        if s.done:
+            self._vlm_log(f"[pilot] mission COMPLETE\n")
+            self.set_cmd_status(f"[pilot] mission complete (tick {s.tick})",
+                                "#0f0")
+
     def _send_command(self, obj, source="user"):
         try:
             with open(COMMANDS_PATH, "a") as f:
@@ -669,16 +597,30 @@ class Viewer:
         else:
             iw = self.tk_img.width()  if self.tk_img else 0
             ih = self.tk_img.height() if self.tk_img else 0
+            pilot_tag = ""
+            if self.pilot and self.pilot.is_running():
+                pilot_tag = f"  [PILOT t{self.pilot.status().tick}]"
             self.status.configure(
                 text=f"frame #{self.frame_count}  "
                      f"shown={iw}x{ih}  zoom={self.zoom:.2f}x  age={age:.2f}s  "
-                     f"[q]uit  [f]ull  [+/-]zoom  [1]reset",
-                foreground="#888")
+                     f"[q]uit  [f]ull  [+/-]zoom  [1]reset{pilot_tag}",
+                foreground="#0f0" if pilot_tag else "#888")
+
+        # Stream pilot ticks into the VLM panel when they fire.
+        self._poll_pilot_status()
 
         self.root.after(REFRESH_MS, self.refresh)
 
     def run(self):
+        # Stop the pilot cleanly on window close so we don't leak verbs into
+        # the command file after the operator has walked away.
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.mainloop()
+
+    def _on_close(self) -> None:
+        if self.pilot and self.pilot.is_running():
+            self.pilot.stop()
+        self.root.destroy()
 
 
 if __name__ == "__main__":

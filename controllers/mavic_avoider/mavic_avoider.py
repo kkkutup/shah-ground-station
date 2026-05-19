@@ -40,7 +40,11 @@ from PIL import Image
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from obstacle_avoidance import load_models       # only this from the old module
+from models import load_models                  # YOLO-World + Depth Anything V2
+from target_tracker import TargetTracker         # ~3-8 ms/frame pixel tracker
+                                                 # — bridges the gap between
+                                                 # Kimi calls with continuous
+                                                 # per-frame visual lock.
 
 # Local module — sits next to this file in the same controller directory.
 from commands import Hypervisor, DroneState, Detection
@@ -244,6 +248,13 @@ HYPERVISOR = Hypervisor(
 )
 print(f"[mavic_avoider] Hypervisor ready. "
       f"Mission: {MISSION_PATH}   Live: {LIVE_COMMANDS_PATH}")
+
+# Single shared tracker. Lives across commands — when approach/orbit ends,
+# the next one can re-acquire on the still-locked patch if applicable.
+# Executors call ds.tracker.acquire() to seed and rely on the per-tick
+# update() done in the main loop below.
+TRACKER = TargetTracker()
+print("[mavic_avoider] TargetTracker ready (CSRT-equivalent NCC tracker).")
 
 # =============================================================================
 # OBSTACLE AVOIDANCE — DEPTH-ONLY, CONTINUOUS PROPORTIONAL
@@ -534,10 +545,23 @@ while robot.step(basic_step) != -1:
     #    forward speed, yaw, and altitude — unless the intent has opted
     #    out per-axis (turn owns yaw, takeoff/land own altitude) or is_force.
     # ------------------------------------------------------------------
+    # Per-frame tracker update. Runs unconditionally — when no executor has
+    # seeded it, tracker.is_lost is True and update() is a fast no-op. When
+    # seeded (by approach/orbit acquiring on a YOLO match), this is what
+    # gives the executors fresh per-frame bbox without re-polling the model.
+    if frame_bgr is not None:
+        tk_found, tk_box = TRACKER.update(frame_bgr)
+        tracked_box = tk_box if tk_found else None
+    else:
+        tracked_box = None
+
     ds = DroneState(
         x=gps.getValues()[0], y=gps.getValues()[1], z=altitude,
         yaw=yaw_rad, yaw_rate=yaw_vel, t=robot.getTime(),
         detections=last_detections,
+        tracker=TRACKER,
+        tracked_box=tracked_box,
+        frame_bgr=frame_bgr,
     )
     intent = HYPERVISOR.step(ds)
 

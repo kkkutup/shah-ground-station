@@ -58,6 +58,19 @@ class DroneState:
     yaw_rate: float   # gyro Z (rad/s)
     t: float          # robot.getTime() (seconds)
     detections: list = field(default_factory=list)   # list[Detection]; latest YOLO-World hits
+    # Continuous visual tracker — bridges the 2-3 s gap between Kimi calls
+    # with a per-frame pixel lock. The controller updates the tracker once
+    # per tick BEFORE calling hypervisor.step(), so:
+    #   - tracker:      always present (the TargetTracker instance)
+    #   - tracked_box:  the current frame's bbox IF locked, else None
+    #   - frame_bgr:    raw camera image, for executors that want to
+    #                   re-seed the tracker mid-flight
+    # `tracker` and `frame_bgr` use Any in the type hint to avoid a cv2
+    # import here (commands.py is imported on the ground side too where
+    # cv2 might not be available).
+    tracker: Optional[object] = None
+    tracked_box: Optional[tuple] = None     # (x, y, w, h) in pixels, or None
+    frame_bgr: Optional[object] = None      # numpy ndarray when present
 
 
 @dataclass
@@ -264,6 +277,270 @@ def _exec_look_for(cmd, ds):
     return intent, complete
 
 
+# ---- approach: semantic version of look_for with VLM-bearing fallback ------
+#
+# Key difference from look_for: when YOLO doesn't see the target, we don't
+# blindly scan — we use `rough_bearing` from the VLM as a steering hint so
+# the drone moves *toward where the VLM said the target is* instead of
+# spinning. This is the verb the VLM pilot emits for "go to X".
+#
+# Args (all optional except description):
+#   description     str         e.g. "two-story house"
+#   rough_bearing   str         left | center | right | behind | none
+#                               VLM's qualitative direction; used only when
+#                               YOLO has no match this frame.
+#   stop_when       str         close | centered | passed | lost_sight
+#                               default: close
+#   timeout         float       seconds, default 6.0 (short so VLM can refresh)
+#
+# Approach completes in ~2-6s; the VLM pilot re-emits each tick with a
+# fresh bearing, so any stale hint is harmless.
+
+APPROACH_TIMEOUT_DEFAULT   = 6.0
+APPROACH_BEARING_YAW_RATE  = 0.35     # rad/s used as the steering hint
+APPROACH_BLIND_FORWARD     = 0.25     # forward speed when only VLM bearing
+APPROACH_LOST_GRACE        = 1.5      # seconds without a match before we
+                                      # accept "lost_sight" as completion
+
+
+def _bearing_to_yaw(rough_bearing):
+    """Translate the VLM's categorical bearing into a yaw_rate hint.
+    Sign matches the existing look_for convention (yaw_rate positive = LEFT)."""
+    b = (rough_bearing or "").strip().lower()
+    if b in ("left", "l", "port"):
+        return  APPROACH_BEARING_YAW_RATE
+    if b in ("right", "r", "starboard"):
+        return -APPROACH_BEARING_YAW_RATE
+    if b == "behind":
+        # 180° flip is too aggressive in one frame; spin steadily LEFT until
+        # the VLM emits a new bearing (which usually happens within 2-3s).
+        return APPROACH_BEARING_YAW_RATE * 1.8
+    if b in ("center", "centre", "ahead", "front"):
+        return 0.0
+    return 0.0
+
+
+def _seed_tracker_from_detection(ds, det):
+    """If the tracker is available and currently lost, seed it from a
+    fresh YOLO detection. Returns True on success."""
+    if ds.tracker is None or ds.frame_bgr is None:
+        return False
+    if not getattr(ds.tracker, "is_lost", True):
+        return True   # already locked, nothing to do
+    x = int(det.x_center - det.width / 2.0)
+    y = int(det.y_center - det.height / 2.0)
+    w = int(det.width)
+    h = int(det.height)
+    return bool(ds.tracker.acquire(ds.frame_bgr, (x, y, w, h)))
+
+
+def _track_to_normalized(box, frame_w, frame_h):
+    """Tracker bbox → the same (lateral, size_frac) signals as a YOLO box."""
+    x, y, w, h = box
+    cx = x + w / 2.0
+    lateral   = (cx - frame_w / 2.0) / (frame_w / 2.0)
+    size_frac = (w * h) / max(1, frame_w * frame_h)
+    return lateral, size_frac
+
+
+def _exec_approach(cmd, ds):
+    description = (cmd.args.get("description") or "").strip()
+    if not description:
+        return ControlIntent(
+            target_altitude=ds.z,
+            accept_brake=False, accept_yaw_avoid=False, accept_climb_avoid=False,
+            status="approach: no description",
+        ), True
+
+    if "start_t" not in cmd.state:
+        cmd.state["start_t"]   = ds.t
+        cmd.state["altitude"]  = ds.z
+        cmd.state["last_seen"] = -1.0
+        cmd.state["last_lateral"] = 0.0      # remember which side target was on
+
+    timeout       = float(cmd.args.get("timeout", APPROACH_TIMEOUT_DEFAULT))
+    stop_when     = (cmd.args.get("stop_when") or "close").strip().lower()
+    rough_bearing = cmd.args.get("rough_bearing") or "none"
+    elapsed       = ds.t - cmd.state["start_t"]
+
+    # Pull frame dimensions from any available source. Tracker and YOLO use
+    # the same camera, so this is consistent across sources.
+    if ds.frame_bgr is not None:
+        frame_h, frame_w = ds.frame_bgr.shape[:2]
+    elif ds.detections:
+        frame_w = ds.detections[0].frame_w
+        frame_h = ds.detections[0].frame_h
+    else:
+        frame_w, frame_h = 640, 480   # fallback (only used for math)
+
+    # ------ source-of-truth selection -------------------------------------
+    # Priority: tracker lock > YOLO detection > VLM rough_bearing hint > scan.
+    # If YOLO has a fresh detection AND the tracker is lost, seed it so the
+    # next frame is on the closed loop too.
+
+    yolo_det = _best_match(ds.detections, description)
+
+    if yolo_det is not None and ds.tracker is not None and getattr(ds.tracker, "is_lost", True):
+        _seed_tracker_from_detection(ds, yolo_det)
+
+    tracker_box = ds.tracked_box
+    source = None
+    lateral = size_frac = 0.0
+
+    if tracker_box is not None:
+        lateral, size_frac = _track_to_normalized(tracker_box, frame_w, frame_h)
+        cmd.state["last_seen"]    = ds.t
+        cmd.state["last_lateral"] = lateral
+        source = "TRK"
+    elif yolo_det is not None:
+        # Tracker hadn't locked yet (or just acquired this frame); use YOLO
+        # for the steering signal this single frame.
+        lateral   = (yolo_det.x_center - frame_w / 2.0) / (frame_w / 2.0)
+        size_frac = (yolo_det.width * yolo_det.height) / max(1, frame_w * frame_h)
+        cmd.state["last_seen"]    = ds.t
+        cmd.state["last_lateral"] = lateral
+        source = "YOLO"
+
+    # ------ Closed-loop tracking (we have a signal) -----------------------
+    if source is not None:
+        centred = max(0.0, 1.0 - abs(lateral))
+        yaw_cmd = max(-1.0, min(1.0, -lateral * LOOK_YAW_GAIN))
+        fwd_cmd = LOOK_FORWARD_MAX * centred * (1.0 - min(size_frac / LOOK_CLOSE_FRAC, 1.0))
+
+        intent = ControlIntent(
+            forward_speed=fwd_cmd,
+            yaw_rate=yaw_cmd,
+            target_altitude=cmd.state["altitude"],
+            accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
+            status=(f"approach {description!r} [{source}]: lat={lateral:+.2f} "
+                    f"size={size_frac*100:.0f}%"),
+        )
+
+        if stop_when == "close":
+            complete = size_frac >= LOOK_CLOSE_FRAC
+        elif stop_when == "centered":
+            complete = abs(lateral) < 0.10
+        elif stop_when in ("passed", "lost_sight"):
+            complete = False
+        else:
+            complete = size_frac >= LOOK_CLOSE_FRAC
+        return intent, (complete or elapsed >= timeout)
+
+    # ------ No live signal — auto-search or VLM-hint fallback -------------
+    since_seen = (ds.t - cmd.state["last_seen"]) if cmd.state["last_seen"] > 0 else None
+
+    if stop_when in ("passed", "lost_sight") and since_seen is not None \
+            and since_seen >= APPROACH_LOST_GRACE:
+        return ControlIntent(
+            target_altitude=cmd.state["altitude"],
+            accept_brake=False, accept_yaw_avoid=False, accept_climb_avoid=False,
+            status=f"approach {description!r}: {stop_when} ({since_seen:.1f}s)",
+        ), True
+
+    # If we had a lock recently, auto-search in the direction it disappeared.
+    # last_lateral > 0 means target was on the RIGHT — drone yaws right
+    # (negative yaw) to bring it back into view.
+    if cmd.state["last_lateral"] != 0.0:
+        auto_yaw = -APPROACH_BEARING_YAW_RATE if cmd.state["last_lateral"] > 0 else APPROACH_BEARING_YAW_RATE
+        status_extra = f"auto-search lat={cmd.state['last_lateral']:+.2f}"
+    else:
+        # No prior lock; use the VLM's bearing hint.
+        auto_yaw = _bearing_to_yaw(rough_bearing)
+        status_extra = f"VLM-hint={rough_bearing}"
+
+    fwd_hint = APPROACH_BLIND_FORWARD if rough_bearing in ("center", "centre",
+                                                          "ahead", "front") \
+               else 0.0
+
+    intent = ControlIntent(
+        forward_speed=fwd_hint,
+        yaw_rate=auto_yaw,
+        target_altitude=cmd.state["altitude"],
+        accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
+        status=(f"approach {description!r} [LOST/{status_extra}]: "
+                f"{elapsed:.1f}/{timeout:.0f}s"),
+    )
+    return intent, elapsed >= timeout
+
+
+# ---- orbit: circle a target ------------------------------------------------
+#
+# Args:
+#   description    str   e.g. "house"  (used to keep target framed when YOLO sees it)
+#   direction      str   left | right   left = CCW from above
+#   radius_class   str   near | mid | far   (sets the strafe-tightness)
+#   timeout        float seconds, default 4.0 — burst length; VLM re-emits
+#
+# How it works (single-axis fixed-wing-style):
+#   Forward + yaw at constant rate traces a circle. yaw direction sets the
+#   orbit sense. When YOLO sees the target, we add a centering bias so the
+#   target stays roughly framed instead of drifting away.
+
+ORBIT_TIMEOUT_DEFAULT     = 4.0
+ORBIT_FORWARD_BY_RADIUS   = {"near": 0.25, "mid": 0.40, "far": 0.60}
+ORBIT_YAW_BY_RADIUS       = {"near": 0.55, "mid": 0.40, "far": 0.30}
+ORBIT_CENTERING_GAIN      = 0.4   # how much YOLO lateral nudges the base yaw
+
+
+def _exec_orbit(cmd, ds):
+    if "start_t" not in cmd.state:
+        cmd.state["start_t"]  = ds.t
+        cmd.state["altitude"] = ds.z
+
+    description  = (cmd.args.get("description") or "").strip()
+    direction    = (cmd.args.get("direction") or "left").strip().lower()
+    radius_class = (cmd.args.get("radius_class") or "mid").strip().lower()
+    timeout      = float(cmd.args.get("timeout", ORBIT_TIMEOUT_DEFAULT))
+    elapsed      = ds.t - cmd.state["start_t"]
+
+    base_fwd = ORBIT_FORWARD_BY_RADIUS.get(radius_class, ORBIT_FORWARD_BY_RADIUS["mid"])
+    base_yaw = ORBIT_YAW_BY_RADIUS.get(radius_class, ORBIT_YAW_BY_RADIUS["mid"])
+    if direction in ("right", "cw", "clockwise"):
+        base_yaw = -base_yaw
+
+    # Centering bias: prefer the tracker's per-frame lock (always current);
+    # fall back to YOLO (latest detection, may be 1-2 ticks stale).
+    yaw = base_yaw
+    tag = ""
+
+    if description:
+        if ds.frame_bgr is not None:
+            frame_h, frame_w = ds.frame_bgr.shape[:2]
+        elif ds.detections:
+            frame_w = ds.detections[0].frame_w
+            frame_h = ds.detections[0].frame_h
+        else:
+            frame_w, frame_h = 640, 480
+
+        # Try the tracker first.
+        lateral = None
+        if ds.tracked_box is not None:
+            lateral, _ = _track_to_normalized(ds.tracked_box, frame_w, frame_h)
+            tag = f" [TRK lat={lateral:+.2f}]"
+        else:
+            yolo_target = _best_match(ds.detections, description)
+            if yolo_target is not None:
+                lateral = (yolo_target.x_center - frame_w / 2.0) / (frame_w / 2.0)
+                # Seed the tracker so subsequent frames stay on the closed loop.
+                if ds.tracker is not None:
+                    _seed_tracker_from_detection(ds, yolo_target)
+                tag = f" [YOLO lat={lateral:+.2f}]"
+
+        if lateral is not None:
+            yaw = base_yaw + (-lateral * ORBIT_CENTERING_GAIN)
+            yaw = max(-1.0, min(1.0, yaw))
+
+    intent = ControlIntent(
+        forward_speed=base_fwd,
+        yaw_rate=yaw,
+        target_altitude=cmd.state["altitude"],
+        accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
+        status=(f"orbit {description or '<no target>'!r} dir={direction} "
+                f"r={radius_class}{tag} {elapsed:.1f}/{timeout:.1f}s"),
+    )
+    return intent, elapsed >= timeout
+
+
 VERBS = {
     "takeoff":  _exec_takeoff,
     "hold":     _exec_hold,
@@ -273,6 +550,8 @@ VERBS = {
     "land":     _exec_land,
     "abort":    _exec_abort,
     "look_for": _exec_look_for,
+    "approach": _exec_approach,
+    "orbit":    _exec_orbit,
 }
 
 
@@ -406,10 +685,15 @@ class Hypervisor:
 
     def requested_classes(self):
         """Class names the active command needs the detector to look for.
-        Empty list = no detection needed (controller can skip YOLO-World)."""
+        Empty list = no detection needed (controller can skip YOLO-World).
+
+        look_for / approach / orbit all carry a `description` arg and benefit
+        from a YOLO box when one is available. (approach and orbit still work
+        without one — they fall back to VLM-bearing hints — but if YOLO can
+        see the target, the closed loop is much tighter.)"""
         with self._lock:
             cmd = self._active
-        if cmd is None or cmd.verb != "look_for":
+        if cmd is None or cmd.verb not in ("look_for", "approach", "orbit"):
             return []
         desc = (cmd.args.get("description") or "").strip().lower()
         return [desc] if desc else []
