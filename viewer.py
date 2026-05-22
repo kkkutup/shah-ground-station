@@ -83,13 +83,14 @@ STALE_AFTER_S  = 2.0                 # status bar turns red after this with no n
 
 # verb → ordered list of arg names (all optional unless required by the verb)
 SHORTHAND = {
-    "takeoff": ["altitude"],
-    "hold":    ["seconds"],
-    "forward": ["seconds", "speed"],
-    "turn":    ["degrees", "rate"],
-    "climb":   ["delta"],
-    "land":    [],
-    "abort":   [],
+    "takeoff":  ["altitude"],
+    "hold":     ["seconds"],
+    "forward":  ["seconds", "speed"],
+    "turn":     ["degrees", "rate"],
+    "climb":    ["delta"],
+    "altitude": ["meters"],
+    "land":     [],
+    "abort":    [],
 }
 
 
@@ -360,6 +361,39 @@ class Viewer:
         if raw.lower().startswith("pilot"):
             self._handle_pilot_command(raw)
             self.entry.delete(0, tk.END)
+            return
+
+        # Layer 0c: persistent class set for the YOLO-World detector.
+        #   classes set car person dog → keep these classes detected always
+        #   classes clear              → drop all persistent classes
+        #   classes list               → ask the controller to print current set
+        # Sent through COMMANDS_PATH as the `_classes` config verb. The
+        # hypervisor handles it directly (not enqueued) — these never tie up
+        # the flight queue or block the active command.
+        if raw.lower().startswith("classes"):
+            tokens = raw.split()[1:]
+            if not tokens:
+                self.set_cmd_status(
+                    "classes: usage: classes set <name...> | clear | list", "#f55")
+                return
+            sub = tokens[0].lower()
+            if sub == "set":
+                names = [t.strip().lower() for t in tokens[1:] if t.strip()]
+                if not names:
+                    self.set_cmd_status("classes set: need at least one name",
+                                        "#f55")
+                    return
+                obj = {"verb": "_classes", "args": {"set": names}}
+            elif sub == "clear":
+                obj = {"verb": "_classes", "args": {"clear": True}}
+            elif sub == "list":
+                obj = {"verb": "_classes", "args": {"list": True}}
+            else:
+                self.set_cmd_status(
+                    f"classes: unknown subcommand '{sub}' — use set/clear/list",
+                    "#f55")
+                return
+            self._send_command(obj, source="classes")
             return
 
         # Layer 1: raw JSON

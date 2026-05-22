@@ -41,10 +41,12 @@ from PIL import Image
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from models import load_models                  # YOLO-World + Depth Anything V2
-from target_tracker import TargetTracker         # ~3-8 ms/frame pixel tracker
-                                                 # — bridges the gap between
-                                                 # Kimi calls with continuous
-                                                 # per-frame visual lock.
+from target_tracker import TargetTracker         # ~3-8 ms/frame NCC pixel
+                                                 # tracker — single locked bbox
+                                                 # for approach/orbit pursuit.
+from detector import DetectionTracker            # multi-target IoU tracker that
+                                                 # smooths raw YOLO output into
+                                                 # persistent Track records.
 
 # Local module — sits next to this file in the same controller directory.
 from commands import Hypervisor, DroneState, Detection
@@ -57,43 +59,73 @@ from controller import Robot
 # CONFIGURATION
 # =============================================================================
 
-# ---- Mavic 2 Pro stabilization (reference Webots controller) ----
+# ---- FPV airframe tuning ----
+# Lowered attitude P-gains so the airframe is allowed to assume big pitch/
+# roll angles before correction kicks in — gives the "FPV freestyle" feel.
 K_VERTICAL_THRUST = 68.5
 K_VERTICAL_OFFSET = 0.6
 K_VERTICAL_P      = 3.0
-K_ROLL_P          = 50.0
-K_PITCH_P         = 30.0
+K_ROLL_P          = 18.0       # was 50 (Webots ref); FPV style
+K_PITCH_P         = 10.0       # was 30 (Webots ref); FPV style
+
+# Fixed-camera mount. 10° upward bias — see ahead during forward dive
+# without making hover views all sky.
+# Webots Mavic2Pro camera pitch motor: NEGATIVE = camera up, positive = down.
+CAMERA_PITCH_FIXED = -0.175    # rad ≈ 10° upward
+CAMERA_ROLL_FIXED  = 0.0
 
 # ---- Mission ----
 TARGET_ALTITUDE_INIT = 2.0     # cruise altitude (above box, below trees)
 WARMUP_SECONDS       = 5.0     # let stabiliser reach altitude before we move
-MISSION_FORWARD_PITCH = -1.5   # constant forward bias (negative = forward)
+MISSION_FORWARD_PITCH = -4.0   # aggressive forward dive at speed 1.0
+                               # (was -1.5 in Webots reference)
 
 # ---- Depth-based avoidance ----
 # Depth values are uint8 [0-255]. Higher = closer (Depth Anything V2 output
 # is normalised so the brightest pixels are nearest the camera).
-NEAR_THRESHOLD       = 110     # depth < this is "far enough, ignore"
-                               # (raised from 80: the desert ground triggers
-                               # constantly at 80 even at altitude 2m)
-GROUND_MASK_FRAC     = 0.45    # ignore the bottom 45% of frame
-                               # (raised from 0.30: at low altitude the floor
-                               # extends well above the bottom 30%)
-DEPTH_INPUT_SCALE    = 0.25    # downscale ratio fed to the depth model
+NEAR_THRESHOLD       = 75      # depth < this is "far enough, ignore"
+GROUND_MASK_FRAC     = 0.45    # fallback ground-mask fraction when we don't
+                               # have a horizon estimate (e.g. depth_map size
+                               # changes mid-flight). Pitch-aware logic in
+                               # _horizon_ground_mask_y() supersedes this when
+                               # the IMU is healthy.
+DEPTH_INPUT_SCALE    = 0.5     # downscale ratio fed to the depth model
+                               # (was 0.25 — bumped now that we accept the
+                               # added GPU cost in exchange for visibly
+                               # sharper depth on small obstacles)
+BLUR_YAW_THRESHOLD   = 1.0     # rad/s — skip YOLO submission when the body
+                               # is yawing faster than this; the frame is
+                               # motion-blurred enough that the detector
+                               # produces noise / hallucinated boxes.
+                               # The IoU tracker coasts through the skip.
 
 # ---- Avoidance control gains ----
-AVOID_YAW_GAIN       = 4.0     # max yaw_disturbance from avoidance vector
-AVOID_YAW_DAMPING    = 1.5     # subtract this × yaw_rate from yaw command
+# Tuning philosophy: heading-preserving strafe. `forward` should *go forward*
+# — the obstacle avoider must not permanently rotate the drone's heading.
+# Instead we bank the airframe (roll) so it slides sideways past the obstacle
+# while still pointing along its commanded direction. Yaw avoidance is left
+# in but small, as a tiny last-resort correction when the obstacle is too
+# wide to strafe past.
+AVOID_ROLL_GAIN      = 6.0     # primary lateral dodge. Positive roll
+                               # banks LEFT → drone strafes LEFT.
+AVOID_YAW_GAIN       = 0.8     # tiny residual yaw bias toward open space —
+                               # small enough that a dodge doesn't rotate
+                               # the drone's path permanently.
+AVOID_YAW_DAMPING    = 1.0     # subtract this × yaw_rate from yaw command
                                # — kills the left-right oscillation when the
-                               # drone yaws past the obstacle and overshoots
-AVOID_BRAKE_MAX      = 0.6     # cap forward-speed reduction at 60% so the
-                               # drone always retains 40% cruise speed —
-                               # rotating in place doesn't get past obstacles
+                               # drone overshoots an obstacle.
+AVOID_BRAKE_MAX      = 0.25    # cap forward-speed reduction at 25%. With
+                               # roll-based avoidance the drone's heading
+                               # stays straight, so we don't need to slow
+                               # down as much — the sideways slide carries it
+                               # past the obstacle while it keeps cruising.
 AVOID_CLIMB_GAIN     = 0.04    # m / step that target_altitude shifts when
                                # vertical avoidance is active
-DEAD_AHEAD_BIAS      = 0.30    # if obstacle is within ±5% of frame center
+DEAD_AHEAD_BIAS      = 0.55    # if obstacle is within ±5% of frame center
                                # AND close, force this much lateral_offset
-                               # to commit to a side (positive = act as if
-                               # obstacle is on the right → yaw left)
+                               # to commit to a side. Now drives roll (not
+                               # yaw) — drone banks decisively one way
+                               # instead of dribbling along the centerline.
 
 # ---- Hypervisor / command system ----
 INTENT_YAW_GAIN      = 1.5     # max yaw_disturbance from intent.yaw_rate=1
@@ -143,9 +175,26 @@ camera = robot.getDevice("camera")
 camera.enable(32)
 print(f"[mavic_avoider] camera: {camera.getWidth()}x{camera.getHeight()} @ 32 ms")
 
+# Camera FOV is needed to convert body pitch into a horizon row in the depth
+# map. Webots reports a horizontal FOV; vertical FOV follows from aspect.
+CAMERA_HFOV_RAD = float(camera.getFov())
+_cam_aspect     = camera.getHeight() / max(1, camera.getWidth())
+CAMERA_VFOV_RAD = 2.0 * np.arctan(np.tan(CAMERA_HFOV_RAD / 2.0) * _cam_aspect)
+print(f"[mavic_avoider] camera FOV: H={np.degrees(CAMERA_HFOV_RAD):.1f}° "
+      f"V={np.degrees(CAMERA_VFOV_RAD):.1f}°")
+
 imu  = robot.getDevice("inertial unit");  imu.enable(basic_step)
-gps  = robot.getDevice("gps");            gps.enable(basic_step)
 gyro = robot.getDevice("gyro");           gyro.enable(basic_step)
+
+# GPS is intentionally disabled to mirror a real FPV drone (no positioning
+# system). The Mavic2Pro proto still ships with one wired in, so we open the
+# device but only enable its altitude channel as a stand-in for what a real
+# FPV would read from a barometer. X/Y are never read; they're zeroed in the
+# DroneState below.
+gps = robot.getDevice("gps")
+gps.enable(basic_step)
+print("[mavic_avoider] GPS device opened but x/y are masked; z is treated "
+      "as a barometer reading.")
 
 camera_roll_motor  = robot.getDevice("camera roll")
 camera_pitch_motor = robot.getDevice("camera pitch")
@@ -249,18 +298,60 @@ HYPERVISOR = Hypervisor(
 print(f"[mavic_avoider] Hypervisor ready. "
       f"Mission: {MISSION_PATH}   Live: {LIVE_COMMANDS_PATH}")
 
-# Single shared tracker. Lives across commands — when approach/orbit ends,
-# the next one can re-acquire on the still-locked patch if applicable.
-# Executors call ds.tracker.acquire() to seed and rely on the per-tick
-# update() done in the main loop below.
-TRACKER = TargetTracker()
-print("[mavic_avoider] TargetTracker ready (CSRT-equivalent NCC tracker).")
+# Two trackers serve different jobs.
+#
+#   PIXEL_TRACKER — NCC patch tracker, locks a single bbox for approach/orbit
+#                   so the executor has a per-frame visual anchor even when
+#                   YOLO blinks. Lives across commands; executors call
+#                   ds.tracker.acquire() to seed it.
+#
+#   DETECTION_TRACKER — IoU multi-target tracker. Eats raw YOLO output,
+#                       returns persistent Track records that survive
+#                       blur-skips and one-frame detector dropouts. Used as
+#                       last_detections for executors + overlay.
+PIXEL_TRACKER     = TargetTracker()
+DETECTION_TRACKER = DetectionTracker()
+print("[mavic_avoider] Trackers ready: NCC pixel tracker + IoU detection tracker.")
 
 # =============================================================================
 # OBSTACLE AVOIDANCE — DEPTH-ONLY, CONTINUOUS PROPORTIONAL
 # =============================================================================
 
-def compute_avoidance(depth_map, target_w, target_h):
+def _horizon_ground_mask_y(body_pitch_rad: float, frame_h: int,
+                           vfov_rad: float) -> int:
+    """
+    Return the Y row in the frame at which the depth band ends and the ground
+    band begins. Above this row is fed to the avoider; below it is treated as
+    ground and zeroed out. Tracks the visual horizon as the airframe pitches.
+
+    Conventions:
+        - Webots Mavic2Pro IMU returns body pitch with positive = nose-DOWN
+          (verified from the reference controller's PID steady state: forward
+          flight, which dives the nose, drives pitch_rad positive).
+        - CAMERA_PITCH_FIXED is the pitch-motor position; negative = camera up.
+          So the camera's elevation above the body's forward axis is
+          `-CAMERA_PITCH_FIXED` (positive when the camera lens is tilted up).
+        - When the camera lens points ABOVE the horizon, the real horizon
+          appears LOWER in the image (more sky on top) — so horizon_frac > 0.5.
+          When it points BELOW horizon, the horizon appears higher → frac < 0.5.
+    """
+    # Camera elevation above horizon (rad, positive = looking up).
+    world_camera_pitch_up = -body_pitch_rad + (-CAMERA_PITCH_FIXED)
+
+    # 0 = top of frame, 1 = bottom. At dead-level (camera_up = 0), horizon
+    # sits at the centerline (0.5). Camera-up shifts the horizon downward
+    # in the image at a rate of 1/vfov per radian of tilt.
+    horizon_frac = 0.5 + world_camera_pitch_up / max(vfov_rad, 1e-3)
+
+    # Keep the depth band at least 40% of the frame tall — even in a steep
+    # forward dive we want enough sky area for obstacle reactivity, not just
+    # a 10-pixel sliver. Cap at 95% so we don't extend into the literal
+    # ground pixels right under the camera.
+    horizon_frac = float(np.clip(horizon_frac, 0.40, 0.95))
+    return int(frame_h * horizon_frac)
+
+
+def compute_avoidance(depth_map, target_w, target_h, ground_y=None):
     """
     Read the depth map and produce continuous control commands.
 
@@ -284,35 +375,45 @@ def compute_avoidance(depth_map, target_w, target_h):
     if depth_map is None:
         return {
             "yaw_cmd":      0.0,
+            "roll_cmd":     0.0,
             "climb_cmd":    0.0,
             "brake_factor": 0.0,
             "max_danger":   0.0,
+            "raw_max":      0,
             "centroid_xy":  None,
             "danger_mask":  None,
         }
 
     h_d, w_d = depth_map.shape
 
-    # 1. Ground mask: zero out the bottom GROUND_MASK_FRAC of the frame.
-    ground_y = int(h_d * (1.0 - GROUND_MASK_FRAC))
+    # 1. Ground mask: zero out everything below the horizon row.
+    #    ground_y is supplied by the caller from the IMU-aware horizon helper;
+    #    if missing (defensive), fall back to the static fraction.
+    if ground_y is None:
+        gy = int(h_d * (1.0 - GROUND_MASK_FRAC))
+    else:
+        # Caller passes ground_y in camera-frame coords; translate to depth-map.
+        gy = int(ground_y * (h_d / max(1, target_h)))
+    gy = max(1, min(h_d - 1, gy))
     masked = depth_map.copy()
-    masked[ground_y:, :] = 0
+    masked[gy:, :] = 0
 
     # 2. Threshold: keep only pixels closer than NEAR_THRESHOLD.
-    #    Use the EXCESS over the threshold as the danger weight, so a pixel
-    #    just barely above threshold contributes ~0, and a maxed-out pixel
-    #    contributes (255 - NEAR_THRESHOLD).
     danger = np.where(masked >= NEAR_THRESHOLD,
                       masked.astype(np.float32) - NEAR_THRESHOLD,
                       0.0)
+
+    raw_max = int(masked.max())
 
     total_weight = danger.sum()
     if total_weight < 1.0:   # nothing close enough
         return {
             "yaw_cmd":      0.0,
+            "roll_cmd":     0.0,
             "climb_cmd":    0.0,
             "brake_factor": 0.0,
             "max_danger":   0.0,
+            "raw_max":      raw_max,
             "centroid_xy":  None,
             "danger_mask":  danger.astype(np.uint8),
         }
@@ -332,14 +433,12 @@ def compute_avoidance(depth_map, target_w, target_h):
     #    So yaw_cmd = +lateral_offset, NOT -lateral_offset (was inverted).
     lateral_offset = (cx_t - target_w / 2.0) / (target_w / 2.0)   # ∈ [-1, 1]
 
-    # Dead-ahead tiebreaker: if obstacle is essentially centred, we'd compute
-    # near-zero yaw and just sit there rotating uselessly. Force a small bias
-    # so the drone commits to one side. Only kicks in for genuinely close
-    # obstacles (max_danger > 0.4) — far ones don't need a forced dodge.
-    # We also need max_danger before this; compute it now.
     max_danger = float(danger.max() / max(1.0, 255.0 - NEAR_THRESHOLD))
     max_danger = min(max_danger, 1.0)
 
+    # Dead-ahead tiebreaker: if obstacle is essentially centred, force a
+    # bias so the drone commits to one side instead of dribbling along
+    # the centerline.
     if abs(lateral_offset) < 0.05 and max_danger > 0.4:
         lateral_offset = DEAD_AHEAD_BIAS
 
@@ -352,12 +451,20 @@ def compute_avoidance(depth_map, target_w, target_h):
     # the ground anyway, so for tall obstacles we just yaw around.
     climb_cmd = max(0.0, vertical_offset) * max_danger
 
+    # Roll is the primary lateral dodge. Same sign as the yaw convention:
+    # positive lateral_offset (obstacle on RIGHT) → positive roll → drone
+    # banks left and strafes left. max_danger gates intensity so distant
+    # threats only nudge it.
+    roll_cmd = lateral_offset * max_danger * AVOID_ROLL_GAIN
+    yaw_cmd  = lateral_offset * max_danger * AVOID_YAW_GAIN
+
     return {
-        # Multiply by max_danger so far obstacles barely affect the drone.
-        "yaw_cmd":      lateral_offset * max_danger * AVOID_YAW_GAIN,
+        "yaw_cmd":      yaw_cmd,
+        "roll_cmd":     roll_cmd,
         "climb_cmd":    climb_cmd,
         "brake_factor": min(max_danger, AVOID_BRAKE_MAX),
         "max_danger":   max_danger,
+        "raw_max":      raw_max,
         "centroid_xy":  (cx_t, cy_t),
         "danger_mask":  danger.astype(np.uint8),
     }
@@ -367,7 +474,8 @@ def compute_avoidance(depth_map, target_w, target_h):
 # VISUALIZATION HELPERS
 # =============================================================================
 
-def render_overlay(frame_bgr, avoid, depth_map, status_lines, detections=None):
+def render_overlay(frame_bgr, avoid, depth_map, status_lines,
+                   detections=None, ground_y=None):
     """
     Compose the live-view PNG: camera frame + heatmap + avoidance arrow +
     YOLO-World detections (when present) + HUD.
@@ -375,14 +483,17 @@ def render_overlay(frame_bgr, avoid, depth_map, status_lines, detections=None):
     h, w = frame_bgr.shape[:2]
     out = frame_bgr.copy()
 
+    # Resolve the ground row used by both the heatmap mask and the HUD line.
+    gy = ground_y if ground_y is not None else int(h * (1.0 - GROUND_MASK_FRAC))
+    gy = max(1, min(h - 1, int(gy)))
+
     # 1. Heatmap: upscale the depth_map to camera size and apply a colormap.
     if depth_map is not None:
         heat_src = cv2.resize(depth_map, (w, h), interpolation=cv2.INTER_LINEAR)
         # Show only pixels above NEAR_THRESHOLD; everything else stays dark.
         heat_src = np.where(heat_src >= NEAR_THRESHOLD, heat_src, 0).astype(np.uint8)
         # Mask the ground band on the overlay too.
-        ground_y = int(h * (1.0 - GROUND_MASK_FRAC))
-        heat_src[ground_y:, :] = 0
+        heat_src[gy:, :] = 0
         if heat_src.max() > 0:
             heat_col = cv2.applyColorMap(heat_src, cv2.COLORMAP_JET)
             mask = (heat_src > 0).astype(np.float32)[..., None] * DRAW_HEATMAP_ALPHA
@@ -393,9 +504,8 @@ def render_overlay(frame_bgr, avoid, depth_map, status_lines, detections=None):
     cv2.line(out, (cx0, 0), (cx0, h), (255, 255, 255), 1)
     cv2.line(out, (0, cy0), (w, cy0), (255, 255, 255), 1)
 
-    # 3. Ground-mask line
-    ground_y = int(h * (1.0 - GROUND_MASK_FRAC))
-    cv2.line(out, (0, ground_y), (w, ground_y), (60, 60, 60), 1)
+    # 3. Ground-mask line (tracks the horizon, so it can shift each frame).
+    cv2.line(out, (0, gy), (w, gy), (60, 60, 60), 1)
 
     # 4. Avoidance vector arrow: from frame centre toward the danger centroid,
     #    length proportional to max_danger.
@@ -420,8 +530,26 @@ def render_overlay(frame_bgr, avoid, depth_map, status_lines, detections=None):
             # Green-to-yellow ramp by confidence.
             c = max(0.0, min(1.0, det.confidence))
             color = (0, 255, int(255 * (1.0 - c)))   # BGR: bright green→yellow
-            cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+            # Track records carry track_id / age / misses; raw Detections
+            # don't. Show them when present so identity stability is visible.
+            tid    = getattr(det, "track_id", None)
+            age    = getattr(det, "age",      None)
+            misses = getattr(det, "misses",   0)
+            # Dashed-style box when coasting (misses > 0) to flag predicted vs
+            # confirmed positions.
+            thickness = 2
+            if misses and misses > 0:
+                # half-tone color when coasting, plus 1px border
+                color = tuple(int(c * 0.55) for c in color)
+                thickness = 1
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, thickness)
             label = f"{det.label} {det.confidence:.2f}"
+            if tid is not None:
+                label += f"  #{tid}"
+            if age is not None:
+                label += f" a{age}"
+            if misses:
+                label += f" m{misses}"
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
             cv2.rectangle(out, (x1, y1 - th - 4), (x1 + tw + 4, y1), color, -1)
             cv2.putText(out, label, (x1 + 2, y1 - 2),
@@ -484,6 +612,9 @@ while robot.step(basic_step) != -1:
     # 1. Sensors
     # ------------------------------------------------------------------
     roll_rad, pitch_rad, yaw_rad = imu.getRollPitchYaw()
+    # altitude reading — real FPVs would get this from a barometer; the
+    # Mavic2Pro proto has no barometer device, so we use the GPS Z channel
+    # as a stand-in. X/Y from GPS are intentionally never read.
     altitude                     = gps.getValues()[2]
     roll_vel, pitch_vel, yaw_vel = gyro.getValues()
     heading_deg = float(np.degrees(yaw_rad)) % 360.0
@@ -500,10 +631,12 @@ while robot.step(basic_step) != -1:
         frame_bgr  = cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2BGR)
 
     # ------------------------------------------------------------------
-    # 3. Camera gimbal (clamped to ±0.5 rad — Webots motor limit)
+    # 3. Camera — FIXED to airframe (FPV style). No gimbal stabilization.
+    #    The body now pitches/rolls with the camera; perception layer must
+    #    cope with image shake, which mirrors real-flight conditions.
     # ------------------------------------------------------------------
-    camera_roll_motor.setPosition( float(np.clip(-0.115 * roll_vel,  -0.5, 0.5)))
-    camera_pitch_motor.setPosition(float(np.clip(-0.100 * pitch_vel, -0.5, 0.5)))
+    camera_roll_motor.setPosition(CAMERA_ROLL_FIXED)
+    camera_pitch_motor.setPosition(CAMERA_PITCH_FIXED)
 
     # ------------------------------------------------------------------
     # 4. Submit a frame to the depth worker; collect any ready depth map.
@@ -518,25 +651,44 @@ while robot.step(basic_step) != -1:
         depth_map = _depth_out_q.get()
 
     # ------------------------------------------------------------------
-    # 4b. YOLO-World detector — only fed when an active command needs it.
-    #     Hypervisor.requested_classes() returns [] for everything except
-    #     look_for, so the detector idles and uses no GPU when not needed.
+    # 4b. YOLO-World detector — only fed when an active command or persistent
+    #     class set wants it. Hypervisor.requested_classes() returns the union
+    #     of (persistent classes from `_classes set ...`) and the active verb's
+    #     subject; empty means nothing is wanted and the detector idles.
+    #
+    #     Two filters wrap the submission:
+    #       - Blur skip: when |yaw_vel| exceeds BLUR_YAW_THRESHOLD the frame
+    #         is too motion-blurred for reliable detection. We skip submission
+    #         and let DETECTION_TRACKER coast its tracks on velocity.
+    #       - Empty wanted: drop stale tracks so a freshly started look_for
+    #         doesn't inherit ghosts from a previous command.
     # ------------------------------------------------------------------
     if world_model is not None and frame_bgr is not None:
         wanted = HYPERVISOR.requested_classes()
-        if wanted and not _world_in_q.full():
+        blur_skip = abs(yaw_vel) > BLUR_YAW_THRESHOLD
+
+        if wanted and not blur_skip and not _world_in_q.full():
             world_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
             _world_in_q.put((world_rgb, wanted))
+
         if not _world_out_q.empty():
-            last_detections = _world_out_q.get()
+            raw_dets = _world_out_q.get()
+            last_detections = DETECTION_TRACKER.update(raw_dets, frame_count)
         elif not wanted:
-            # No verb wants detections — drop stale ones so look_for starts clean.
+            DETECTION_TRACKER.reset()
             last_detections = []
+        else:
+            # No new YOLO output this tick — coast existing tracks one step.
+            last_detections = DETECTION_TRACKER.coast(frame_count)
 
     # ------------------------------------------------------------------
     # 5. Compute continuous avoidance commands from the depth map
+    #    Ground mask follows the visual horizon — as the airframe pitches
+    #    nose-down for forward cruise, more of the frame is ground and the
+    #    mask moves up so the avoider doesn't react to terrain.
     # ------------------------------------------------------------------
-    avoid = compute_avoidance(depth_map, cam_w, cam_h)
+    ground_y_cam = _horizon_ground_mask_y(pitch_rad, cam_h, CAMERA_VFOV_RAD)
+    avoid = compute_avoidance(depth_map, cam_w, cam_h, ground_y=ground_y_cam)
 
     # ------------------------------------------------------------------
     # 6. Hypervisor → ControlIntent → merge with avoidance veto
@@ -545,38 +697,43 @@ while robot.step(basic_step) != -1:
     #    forward speed, yaw, and altitude — unless the intent has opted
     #    out per-axis (turn owns yaw, takeoff/land own altitude) or is_force.
     # ------------------------------------------------------------------
-    # Per-frame tracker update. Runs unconditionally — when no executor has
-    # seeded it, tracker.is_lost is True and update() is a fast no-op. When
+    # Per-frame NCC tracker update. Runs unconditionally — when no executor
+    # has seeded it, is_lost is True and update() is a fast no-op. When
     # seeded (by approach/orbit acquiring on a YOLO match), this is what
     # gives the executors fresh per-frame bbox without re-polling the model.
     if frame_bgr is not None:
-        tk_found, tk_box = TRACKER.update(frame_bgr)
+        tk_found, tk_box = PIXEL_TRACKER.update(frame_bgr)
         tracked_box = tk_box if tk_found else None
     else:
         tracked_box = None
 
+    # x, y masked: no GPS in real FPV. Only z (altitude / barometer-proxy) is used.
     ds = DroneState(
-        x=gps.getValues()[0], y=gps.getValues()[1], z=altitude,
+        x=0.0, y=0.0, z=altitude,
         yaw=yaw_rad, yaw_rate=yaw_vel, t=robot.getTime(),
         detections=last_detections,
-        tracker=TRACKER,
+        tracker=PIXEL_TRACKER,
         tracked_box=tracked_box,
         frame_bgr=frame_bgr,
     )
     intent = HYPERVISOR.step(ds)
 
     if intent.is_force:
-        brake = 0.0; yaw_avoid = 0.0; climb_bias = 0.0
+        brake = 0.0; yaw_avoid = 0.0; roll_avoid = 0.0; climb_bias = 0.0
     else:
         brake      = avoid["brake_factor"] if intent.accept_brake       else 0.0
+        # Both yaw and roll avoidance ride the same intent flag — the verb
+        # opts into "let the avoider steer me" or it doesn't. Roll is the
+        # dominant axis (heading-preserving strafe); yaw is a tiny bias.
         yaw_avoid  = avoid["yaw_cmd"]      if intent.accept_yaw_avoid   else 0.0
+        roll_avoid = avoid["roll_cmd"]     if intent.accept_yaw_avoid   else 0.0
         climb_bias = (avoid["climb_cmd"] * AVOID_CLIMB_GAIN
                       if intent.accept_climb_avoid else 0.0)
 
     pitch_disturbance = intent.forward_speed * MISSION_FORWARD_PITCH * (1.0 - brake)
     yaw_disturbance   = (intent.yaw_rate * INTENT_YAW_GAIN
                          + yaw_avoid - AVOID_YAW_DAMPING * yaw_vel)
-    roll_disturbance  = 0.0
+    roll_disturbance  = roll_avoid
     target_altitude   = float(np.clip(intent.target_altitude + climb_bias, 0.1, 30.0))
 
     # ------------------------------------------------------------------
@@ -605,14 +762,19 @@ while robot.step(basic_step) != -1:
     status_lines = [
         "{}  {}".format("!FORCE!" if intent.is_force else " norm  ",
                         intent.status),
-        "avoid: danger={:.2f} brake={:.2f} yaw={:+.2f} climb={:+.2f}".format(
+        "avoid: dgr={:.2f} brk={:.2f} roll={:+.2f} yaw={:+.2f} "
+        "raw_max={:3d} thr={}".format(
             avoid["max_danger"], avoid["brake_factor"],
-            avoid["yaw_cmd"], avoid["climb_cmd"]),
-        "alt={:.2f}m (tgt={:.2f})  hdg={:.0f}°  yaw_rate={:+.2f} rad/s".format(
-            altitude, target_altitude, heading_deg, yaw_vel),
+            avoid["roll_cmd"], avoid["yaw_cmd"],
+            avoid.get("raw_max", 0), NEAR_THRESHOLD),
+        "alt={:.2f}m (tgt={:.2f})  hdg={:.0f}°  yaw_rate={:+.2f} rad/s  "
+        "pitch={:+.2f} ground_y={}".format(
+            altitude, target_altitude, heading_deg, yaw_vel,
+            pitch_rad, ground_y_cam),
     ]
     overlay = render_overlay(frame_bgr, avoid, depth_map, status_lines,
-                             detections=last_detections)
+                             detections=last_detections,
+                             ground_y=ground_y_cam)
     write_view(overlay)
     write_raw(frame_bgr)   # clean copy for the VLM
 

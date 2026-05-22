@@ -173,6 +173,22 @@ def _exec_climb(cmd, ds):
     return intent, abs(ds.z - target) < 0.2
 
 
+def _exec_altitude(cmd, ds):
+    """Go to an absolute altitude (m). Complement of climb, which is relative.
+    `altitude 8`  → fly to 8 m AGL regardless of current height.
+    """
+    if "target" not in cmd.state:
+        meters = float(cmd.args.get("meters", ds.z))
+        cmd.state["target"] = max(0.1, meters)
+    target = cmd.state["target"]
+    intent = ControlIntent(
+        target_altitude=target,
+        accept_climb_avoid=False,
+        status=f"altitude -> {target:.1f}m  (alt={ds.z:.2f})",
+    )
+    return intent, abs(ds.z - target) < 0.2
+
+
 def _exec_land(cmd, ds):
     intent = ControlIntent(
         target_altitude=0.1,
@@ -547,6 +563,7 @@ VERBS = {
     "forward":  _exec_forward,
     "turn":     _exec_turn,
     "climb":    _exec_climb,
+    "altitude": _exec_altitude,
     "land":     _exec_land,
     "abort":    _exec_abort,
     "look_for": _exec_look_for,
@@ -571,6 +588,11 @@ class Hypervisor:
         self._active: Optional[Command] = None
         self._lock = threading.Lock()
         self._live_path = live_jsonl_path
+        # Operator-managed class list that the YOLO detector always scans for,
+        # independent of any flight verb. Set via the `_classes` config verb
+        # (from viewer `classes set ...`). Active commands add their own
+        # description on top — see requested_classes().
+        self._persistent_classes: set = set()
 
         if mission_path and os.path.exists(mission_path):
             self._load_mission(mission_path)
@@ -595,6 +617,11 @@ class Hypervisor:
                 self._queue.put(cmd)
                 print(f"[hypervisor] queued from mission: {cmd.verb} {cmd.args}")
 
+    # Config verbs (leading underscore) bypass the flight queue and mutate
+    # Hypervisor state in place. _parse_line lets them through; the tail
+    # loop dispatches them via _handle_config.
+    _CONFIG_VERBS = {"_classes"}
+
     def _parse_line(self, raw):
         s = raw.strip()
         if not s or s.startswith("#"):
@@ -605,7 +632,7 @@ class Hypervisor:
             print(f"[hypervisor] bad JSON: {s!r} ({e})")
             return None
         verb = obj.get("verb")
-        if verb not in VERBS:
+        if verb not in VERBS and verb not in self._CONFIG_VERBS:
             print(f"[hypervisor] unknown verb: {verb!r}  (valid: {list(VERBS)})")
             return None
         return Command(
@@ -614,6 +641,23 @@ class Hypervisor:
             priority=obj.get("priority", "normal"),
             raw_text=s,
         )
+
+    def _handle_config(self, cmd) -> None:
+        if cmd.verb == "_classes":
+            args = cmd.args or {}
+            if "set" in args:
+                items = {str(s).strip().lower() for s in args["set"] if str(s).strip()}
+                with self._lock:
+                    self._persistent_classes = items
+                print(f"[hypervisor] persistent YOLO classes: {sorted(items)}")
+            elif args.get("clear"):
+                with self._lock:
+                    self._persistent_classes = set()
+                print("[hypervisor] persistent YOLO classes cleared")
+            elif args.get("list"):
+                with self._lock:
+                    cl = sorted(self._persistent_classes)
+                print(f"[hypervisor] persistent YOLO classes: {cl}")
 
     def _tail_loop(self, path):
         """Daemon thread: poll the live JSONL file for new lines."""
@@ -637,7 +681,9 @@ class Hypervisor:
                     cmd = self._parse_line(raw)
                     if cmd is None:
                         continue
-                    if cmd.verb == "abort":
+                    if cmd.verb in self._CONFIG_VERBS:
+                        self._handle_config(cmd)
+                    elif cmd.verb == "abort":
                         self._drain_and_set(cmd)
                         print("[hypervisor] ABORT - queue cleared")
                     else:
@@ -684,16 +730,15 @@ class Hypervisor:
             return intent
 
     def requested_classes(self):
-        """Class names the active command needs the detector to look for.
-        Empty list = no detection needed (controller can skip YOLO-World).
-
-        look_for / approach / orbit all carry a `description` arg and benefit
-        from a YOLO box when one is available. (approach and orbit still work
-        without one — they fall back to VLM-bearing hints — but if YOLO can
-        see the target, the closed loop is much tighter.)"""
+        """Class names the detector should scan for this tick. Union of:
+          - the operator's persistent class set (from `classes set ...`)
+          - the active command's `description` if it's a YOLO-using verb.
+        Empty list = YOLO can idle this tick."""
         with self._lock:
             cmd = self._active
-        if cmd is None or cmd.verb not in ("look_for", "approach", "orbit"):
-            return []
-        desc = (cmd.args.get("description") or "").strip().lower()
-        return [desc] if desc else []
+            classes = set(self._persistent_classes)
+        if cmd is not None and cmd.verb in ("look_for", "approach", "orbit"):
+            desc = (cmd.args.get("description") or "").strip().lower()
+            if desc:
+                classes.add(desc)
+        return sorted(classes)

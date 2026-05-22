@@ -44,6 +44,7 @@ Usage:
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import threading
@@ -67,6 +68,12 @@ DEFAULT_TICK_INTERVAL_S = float(os.environ.get("PILOT_TICK_INTERVAL_S", "2.5"))
 # gets distracted by stale observations. 10 is a reasonable default.
 DEFAULT_MEMORY_WINDOW = int(os.environ.get("PILOT_MEMORY_WINDOW", "10"))
 
+# Frame-buffer cadence + depth. 5 Hz × 10 frames = ~2 s of history per call.
+# At higher cadence the deque just stays current; at lower depth the model
+# sees less motion context. Both tunable via env.
+DEFAULT_BUFFER_HZ    = float(os.environ.get("PILOT_FRAME_BUFFER_HZ",    "5.0"))
+DEFAULT_BUFFER_DEPTH = int(  os.environ.get("PILOT_FRAME_BUFFER_DEPTH", "10"))
+
 # Verbs the model is allowed to emit. Anything outside this set is dropped
 # with a warning (keeps Kimi from inventing verbs that don't exist).
 # `approach` and `orbit` are the semantic verbs the pilot prompt prefers;
@@ -79,6 +86,68 @@ ALLOWED_VERBS = {
 # When the pilot emits `climb` with a categorical "direction" arg (the new
 # prompt's contract), translate to the numeric "delta" the executor expects.
 _CLIMB_DELTA_BY_DIRECTION = {"up": 1.0, "down": -1.0}
+
+
+class FrameBuffer:
+    """Background poller that maintains a rolling buffer of recent camera
+    frames. The pilot reads `snapshot()` each tick and sends the whole list
+    to the VLM as multi-image input, so the model can reason about motion
+    instead of a single frozen frame.
+
+    Polls a single PNG file (atomic-written by the Webots controller). Uses
+    mtime to skip duplicates so a slow producer doesn't fill the buffer with
+    copies of the same frame.
+    """
+
+    def __init__(self,
+                 frame_path: str = "/tmp/mavic_raw.png",
+                 poll_hz: float = DEFAULT_BUFFER_HZ,
+                 depth: int = DEFAULT_BUFFER_DEPTH):
+        self._frame_path = frame_path
+        self._interval = 1.0 / max(0.1, poll_hz)
+        self._frames: "collections.deque[bytes]" = collections.deque(
+            maxlen=max(1, depth))
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_mtime: float = 0.0
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="FrameBuffer", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+
+    def snapshot(self) -> list:
+        """Return the current contents oldest-first. Cheap copy under lock."""
+        with self._lock:
+            return list(self._frames)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._frames)
+
+    def _run(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                mtime = os.path.getmtime(self._frame_path)
+                if mtime != self._last_mtime:
+                    with open(self._frame_path, "rb") as f:
+                        data = f.read()
+                    if data:
+                        with self._lock:
+                            self._frames.append(data)
+                        self._last_mtime = mtime
+            except OSError:
+                # Frame file not yet present (controller still booting), or a
+                # mid-write race. Either way: back off and retry.
+                pass
+            self._stop_evt.wait(self._interval)
 
 
 @dataclass
@@ -104,6 +173,8 @@ class VlmPilot:
                  memory_path: str = "/tmp/mavic_pilot_memory.jsonl",
                  tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
                  memory_window: int = DEFAULT_MEMORY_WINDOW,
+                 buffer_hz: float = DEFAULT_BUFFER_HZ,
+                 buffer_depth: int = DEFAULT_BUFFER_DEPTH,
                  inherit_memory: bool = False):
         if not goal.strip():
             raise ValueError("VlmPilot needs a non-empty goal.")
@@ -118,6 +189,14 @@ class VlmPilot:
         self._thread: Optional[threading.Thread] = None
         self._status_lock = threading.Lock()
         self._status = PilotStatus()
+
+        # Rolling frame buffer: gives the model a ~2 s clip of motion each
+        # tick instead of a single stale snapshot.
+        self._buffer = FrameBuffer(
+            frame_path=frame_path,
+            poll_hz=buffer_hz,
+            depth=buffer_depth,
+        )
 
         # Memory file: truncate by default (fresh mission). Inherit mode
         # keeps the existing file so prior knowledge carries over.
@@ -136,12 +215,16 @@ class VlmPilot:
         self._stop_evt.clear()
         with self._status_lock:
             self._status = PilotStatus(started_at=time.time())
+        # Buffer starts FIRST so by the time the first tick fires (~2.5 s
+        # later) we already have a full deque of frames.
+        self._buffer.start()
         self._thread = threading.Thread(
             target=self._run, name="VlmPilot", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_evt.set()
+        self._buffer.stop()
 
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
@@ -155,7 +238,9 @@ class VlmPilot:
 
     def _run(self) -> None:
         print(f"[vlm_pilot] starting. goal={self.goal!r} "
-              f"tick={self.tick_interval_s}s memory_window={self.memory_window}")
+              f"tick={self.tick_interval_s}s memory_window={self.memory_window} "
+              f"buffer={self._buffer._frames.maxlen} frames @ "
+              f"{1.0 / self._buffer._interval:.1f} Hz")
         tick = 0
         while not self._stop_evt.is_set():
             tick += 1
@@ -182,21 +267,20 @@ class VlmPilot:
         print("[vlm_pilot] stopped.")
 
     def _one_tick(self, tick: int) -> Optional[dict]:
-        # 1) read frame
-        try:
-            with open(self.frame_path, "rb") as f:
-                frame = f.read()
-        except OSError as e:
-            raise RuntimeError(f"can't read frame {self.frame_path}: {e}")
-
-        if not frame:
-            raise RuntimeError(f"empty frame at {self.frame_path}")
+        # 1) snapshot the rolling frame buffer (oldest → newest)
+        frames = self._buffer.snapshot()
+        if not frames:
+            # Buffer hasn't caught a frame yet — controller is probably still
+            # booting. Skip this tick rather than error out; next interval the
+            # buffer should be populated.
+            raise RuntimeError(
+                f"frame buffer empty — no frames yet at {self.frame_path}")
 
         # 2) load last N memory lines
         memory_lines = self._read_memory_tail(self.memory_window)
 
-        # 3) call the pilot
-        decision = llm_backend.call_pilot(frame, self.goal, memory_lines)
+        # 3) call the pilot with the whole clip
+        decision = llm_backend.call_pilot(frames, self.goal, memory_lines)
 
         verb = (decision.get("verb") or "").strip()
         args = decision.get("args") or {}
@@ -253,7 +337,7 @@ class VlmPilot:
             self._status.last_error = None
             self._status.last_tick_at = time.time()
 
-        print(f"[vlm_pilot] t{tick} verb={verb} args={args} "
+        print(f"[vlm_pilot] t{tick} ({len(frames)} frames) verb={verb} args={args} "
               f"scene={scene[:80]!r} plan={plan[:60]!r}")
 
         return decision

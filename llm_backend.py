@@ -108,11 +108,23 @@ that are not visible.
 
 PILOT_SYSTEM_PROMPT = """\
 You are the strategic pilot of a Mavic 2 Pro drone in GPS-denied flight.
-You receive (1) the current camera frame, (2) the mission GOAL, and (3) a
-short MEMORY of your recent decisions. Each turn you emit ONE high-level
-intent. A deterministic flight executive on the drone owns the actual
-geometry — exact yaw angles, exact forward durations, frame-by-frame
-tracking. YOUR JOB is semantic, not numeric.
+You receive (1) a SHORT SEQUENCE of recent camera frames, (2) the mission
+GOAL, and (3) a short MEMORY of your recent decisions. Each turn you emit
+ONE high-level intent. A deterministic flight executive on the drone owns
+the actual geometry — exact yaw angles, exact forward durations, frame-by-
+frame tracking. YOUR JOB is semantic, not numeric.
+
+# INPUT FORMAT (READ THIS CAREFULLY)
+Each turn you receive a SEQUENCE of frames (typically 8-12) covering the
+last ~2 seconds, ordered OLDEST-FIRST → NEWEST-LAST. Treat the final frame
+as "now". Use the differences between frames to reason about motion:
+  - Targets GROWING across frames  = you are closing range.
+  - Targets SHRINKING across frames = you are pulling away or rotating off.
+  - Targets DRIFTING LEFT across frames  = your yaw is bringing them right.
+  - Targets DRIFTING RIGHT across frames = your yaw is bringing them left.
+  - Targets disappearing off an edge = you've turned past them.
+A single frozen frame is the wrong default — always check whether motion
+in the sequence confirms or contradicts the memory.
 
 # YOU DO NOT PICK NUMBERS
 The executive owns precision. You describe the world, name the next intent,
@@ -160,7 +172,8 @@ The lower-level intents — use these only when approach/orbit don't fit:
 Return EXACTLY ONE JSON object. No prose, no markdown, no code fences.
 
 {
-  "scene":       "<1-2 short sentences: what you actually see in the frame.
+  "scene":       "<1-2 short sentences: what you actually see in the NEWEST
+                 frame (with motion noted from the sequence when relevant).
                  Name objects you can identify. Use LEFT / CENTER / RIGHT
                  and NEAR / MID / FAR. Do NOT invent objects. If unsure,
                  say so.>",
@@ -197,8 +210,9 @@ actually committed. Use memory to:
   stuck; change the intent (climb to gain a vantage, orbit a quarter turn).
 
 # RULES
-- NEVER claim to see something you don't actually see in the current frame.
-  Memory of a landmark is fine; pretending it's visible right now is fatal.
+- NEVER claim to see something that isn't in the frame sequence. Memory of
+  a landmark you saw earlier is fine; pretending it's visible right now is
+  fatal. The newest frame is the ground truth for "right now".
 - If the executive vetoes your "approach" (next frame's scene barely
   changed for 2+ turns), an obstacle is in the way. Emit climb up + approach
   again, or orbit a quarter turn to find a different angle.
@@ -259,7 +273,7 @@ class LlmBackend:
     def call_vlm(self, question: str, image_bytes: bytes) -> str:
         raise NotImplementedError
 
-    def call_pilot(self, image_bytes: bytes, goal: str,
+    def call_pilot(self, images: list, goal: str,
                    memory_lines: list) -> dict:
         raise NotImplementedError
 
@@ -345,32 +359,46 @@ class OpenAiCompatibleBackend(LlmBackend):
 
     # ---- Pilot (multimodal + memory) -----------------------------------------
 
-    def call_pilot(self, image_bytes: bytes, goal: str,
+    def call_pilot(self, images: list, goal: str,
                    memory_lines: list) -> dict:
-        """One pilot turn. Returns the parsed dict from PILOT_SYSTEM_PROMPT:
+        """One pilot turn. `images` is a list of PNG bytes ordered oldest-first
+        (newest is "now"). Returns the parsed dict from PILOT_SYSTEM_PROMPT:
         {scene, plan_step, verb, args, memory_note, done}."""
-        b64 = base64.b64encode(image_bytes).decode("ascii")
+        if not images:
+            raise ValueError("call_pilot requires at least one image")
+
+        n_imgs = len(images)
         memory_block = ("\n".join(f"- {ln}" for ln in memory_lines)
                         if memory_lines else "(empty — this is your first turn)")
         user_text = (
             f"GOAL: {goal}\n\n"
             f"MEMORY (most recent last):\n{memory_block}\n\n"
-            f"Now: emit ONE next action as JSON per the system prompt format."
+            f"The {n_imgs} frames below show the last ~2 seconds of camera view, "
+            f"oldest first, newest last. Use the SEQUENCE to reason about motion; "
+            f"the final frame is 'now'. "
+            f"Emit ONE next action as JSON per the system prompt format."
         )
+
+        content = [{"type": "text", "text": user_text}]
+        for img in images:
+            b64 = base64.b64encode(img).decode("ascii")
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{b64}"},
+            })
+
         payload = {
             "model": self.vlm_model,
             "messages": [
                 {"role": "system", "content": PILOT_SYSTEM_PROMPT},
-                {"role": "user", "content": [
-                    {"type": "text", "text": user_text},
-                    {"type": "image_url",
-                     "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                ]},
+                {"role": "user", "content": content},
             ],
             "temperature": 0.2,
             "max_tokens": 500,
         }
-        data = self._post(payload, timeout_s=self.timeout_s * 2)
+        # Multi-image inference on a local CPU VLM can take several seconds —
+        # give it a generous timeout. Cloud paths still benefit from headroom.
+        data = self._post(payload, timeout_s=self.timeout_s * 4)
         raw = data["choices"][0]["message"]["content"]
         return _extract_json(raw)
 
@@ -460,5 +488,5 @@ def call_vlm(question: str, image_bytes: bytes) -> str:
     return active_backend().call_vlm(question, image_bytes)
 
 
-def call_pilot(image_bytes: bytes, goal: str, memory_lines: list) -> dict:
-    return active_backend().call_pilot(image_bytes, goal, memory_lines)
+def call_pilot(images: list, goal: str, memory_lines: list) -> dict:
+    return active_backend().call_pilot(images, goal, memory_lines)

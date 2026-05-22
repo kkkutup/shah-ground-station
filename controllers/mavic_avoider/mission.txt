@@ -1,13 +1,13 @@
-# Mavic Avoider — phase 1 default mission.
+# Mavic Avoider — startup mission.
 # One JSON command per line. Lines starting with '#' are ignored.
-# Loaded eagerly at controller startup; live commands from
-# /tmp/mavic_commands.jsonl (typed in the viewer) are appended afterwards.
-
-{"verb": "takeoff", "args": {"altitude": 3.0}}
-{"verb": "hold",    "args": {"seconds": 2}}
-{"verb": "forward", "args": {"seconds": 8}}
-{"verb": "turn",    "args": {"degrees": 90}}
-{"verb": "forward", "args": {"seconds": 5}}
-{"verb": "turn",    "args": {"degrees": -90}}
-{"verb": "forward", "args": {"seconds": 5}}
-{"verb": "land"}
+# Loaded eagerly at controller startup; live commands typed in the viewer
+# (or written by the VLM pilot) are appended via /tmp/mavic_commands.jsonl.
+#
+# Empty by default — the drone stays idle on the ground until you issue
+# commands from the viewer console (e.g. `takeoff 3`, `pilot find the car`).
+#
+# Example mission (uncomment to use):
+# {"verb": "takeoff", "args": {"altitude": 3.0}}
+# {"verb": "hold",    "args": {"seconds": 2}}
+# {"verb": "forward", "args": {"seconds": 5}}
+# {"verb": "land"}
