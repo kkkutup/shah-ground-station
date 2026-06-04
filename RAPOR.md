@@ -1,6 +1,6 @@
 # Kestrel MK-1 — Proje Raporu
 
-## Kestrel-mk1 ne yapıyor
+## Kestrel-MK1 ne yapıyor
 
 Kestrel GNSS/GPS-denied bölgelerde yalnızca tekil kamera, FC üzerinde bulunan
 barometre ve altimetreyi kullanarak uçuş sağlayabilen bi' proof-of-concept
