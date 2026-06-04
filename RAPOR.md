@@ -1,151 +1,182 @@
 # Kestrel MK-1 — Proje Raporu
 
-## Proje ne yapıyor
+## Kestrel-mk1 ne yapıyor
 
-Bu projede Webots benzetim programında bir Mavic 2 Pro drone'u uçurduk. Drone
-tek bir kameradan gördüğü görüntüyle çevresini anlıyor, önündeki engellerden
-kaçıyor ve kendisine söylediğimiz bir nesneyi (mesela "araba") tek başına arayıp
-buluyor, bulunca da üstüne kilitlenip takip ediyor. Ayrıca uçuşu canlı izlemek ve
-drone'a komut vermek için ayrı bir kontrol ekranı (yer istasyonu) yaptık.
+Kestrel GNSS/GPS-denied bölgelerde yalnızca tekil kamera, FC üzerinde bulunan
+barometre ve altimetreyi kullanarak uçuş sağlayabilen bi' proof-of-concept
+hipervizördür. Yalnızca kontrollü ortamlarda denenen türdaşlarına kıyasla farkı
+herhangi reinforcement eğitim aşaması içermemesidir. Teoride ilk kez bulunduğu
+ortamlarda dahi verilen hedefleri tanımlayıp çeşitli yaklaşma manevraları
+gerçekleştirebilir.
 
-## Neden böyle yaptık
+## neden böyle bi' yaklaşım
 
-Gerçek hayatta drone'lar her zaman GPS bulamaz veya GPS güvenilir olmayabilir.
-Bu yüzden drone'un sadece kendi kamerasıyla çevreyi anlaması, engele çarpmaması ve
-verdiğimiz görevi yapması önemli. Biz de bunu güvenli bir şekilde denemek için
-gerçek bir drone yerine benzetim ortamında çalıştık. Kamerayı drone'un gövdesine
-sabitledik, yani kamera drone'la birlikte sallanıyor. Bu da gerçek bir FPV
-uçuşuna daha çok benziyor ve algılamayı daha zorlu hale getiriyor.
+Saha koşullarında GNSS çoğu zaman ya jamming altında ya da hiç yok. Bu yüzden
+konumu dışarıdan beslemek yerine, aracın yalnızca onboard sensörlerinden (tek
+kamera + barometre/altimetre) çevreyi çıkarması hedeflendi. Konum tutuşu (x, y)
+bilinçli olarak maskelendi; yalnızca z (irtifa) kullanılıyor, yani sistem GPS'siz
+bi' FPV uçuşuna mümkün olduğunca yakın koşulda sınanıyor.
 
-## Sistem nasıl kurulu
+İkinci tasarım kararı kamerayı gövdeye sabit montelemek oldu. Jimbal yok; gövde
+yalpaladıkça/yunusladıkça frame de sallanıyor. Bu, algılama katmanını gerçek uçuş
+gürültüsüne maruz bırakıyor ve sistemin sabit, temiz görüntüye bağımlı kalmasını
+engelliyor.
 
-Program iki ayrı parçadan oluşuyor ve bu iki parça birbirine dosyalar üzerinden
-mesaj yolluyor.
+Reinforcement aşaması bilinçli olarak dışarıda bırakıldı. Hedef tanıma
+open-vocabulary bi' detector üzerinden yürüdüğü için sistem önceden görmediği
+sınıfları da prompt'la çağırabiliyor; bu da onu eğitildiği dağılıma kilitli
+kalmaktan kurtarıyor.
 
-Birinci parça denetleyici. Bu kısım Webots'un içinde çalışıyor ve asıl uçuşu o
-yapıyor. Her 8 milisaniyede bir drone'un eğim açılarını, yüksekliğini ve kamera
-görüntüsünü okuyor, motorları ona göre sürüyor. Derinlik ve nesne tanıma gibi ağır
-işleri ayrı bir iş parçacığında (thread) yapıyor. Böylece bu işler yavaş olsa bile
-asıl uçuş döngüsünü yavaşlatmıyor; sadece görüntü işleme hızı biraz düşüyor.
+## mimari
 
-İkinci parça yer istasyonu. Bu da bizim baktığımız ekran. Kamerayı, drone'un
-durumunu gösteriyor ve buradan komut yazabiliyoruz. Bu iki parça birbirinden
-bağımsız çalışıyor, yani birini kapatıp açsak bile diğeri etkilenmiyor. İkisi de
-aynı bilgisayarda çalıştığı için aralarındaki dosyalar bir tür posta kutusu gibi
-çalışıyor.
+Kestrel iki ayrı process olarak koşar, ikisi de aynı makinede ama birbirinden
+bağımsız. Haberleşme basit bi' dosya bus'ı üzerinden: bi' taraf annotated kamera
+frame'ini ve telemetriyi diske yazar, diğeri okur.
 
-## Kullandığımız parçalar
+**Controller.** Webots'un içinde `<extern>` client olarak koşar; asıl uçuşu yapan
+kısım burası. Her 8 ms'lik tick'te IMU'yu, barometreyi ve kamerayı okur, Mavic 2
+Pro stabilizasyon PID'lerini çalıştırır, engelden kaçınma ile aktif komutun
+ürettiği intent'i birleştirip dört rotoru sürer. Depth estimation ve detection
+gibi ağır işler ayrı worker thread'lerde, drop-old (eskiyi at) kuyrukla koşar.
+Böylece modelin latency'si yalnızca algı oranını (FPS) düşürür; 8 ms'lik kontrol
+loop'unu asla bloklamaz.
 
-**Derinlik tahmini.** Tek kameralı görüntüden derinlik çıkarmak için
-Depth-Anything-V2 adlı bir model kullandık. Bu model her kare için bir derinlik
-haritası veriyor, yani görüntüde neyin yakın neyin uzak olduğunu söylüyor.
-Engelden kaçınma sadece bu haritayı kullanıyor.
+**Ground station.** Ayrı bi' process (`viewer.py`). Sadece paylaşılan
+görüntü/telemetri dosyalarını okur ve komut dosyasına satır ekler; controller'ı
+hiç import etmez. Bu yüzden iki tarafı bağımsızca restart edebilirsin. Paylaşılan
+dosyalar `/tmp/…` altında (Windows'ta `C:\tmp\`) tutulur; iki process de aynı
+makinede olduğu için bu yol hızlı bi' yerel mailbox gibi davranır.
 
-**Nesne tanıma.** Hedefi bulmak için YOLO-World kullandık. Bunun güzel tarafı,
-önceden belirli sınıflara takılı kalmaması. Yani çalışırken "araba" yazınca o
-anda arabayı arıyor, "insan" yazınca insanı arıyor. Hedefi yer istasyonundan
-istediğimiz zaman değiştirebiliyoruz.
+## algılama katmanı
 
-**İki ayrı takipçi.** Sadece tanıma yetmiyor çünkü YOLO bilgisayarın işlemcisinde
-çalıştığı için saniyede sadece birkaç kez sonuç veriyor ve arada boşluklar oluyor.
-Bu boşlukları doldurmak için iki takipçi kullandık. Biri hedefin küçük bir
-görüntü parçasını her karede takip ediyor. Diğeri ise YOLO'nun sonuçlarını
-birbirine bağlayıp tek bir kötü karede hedefi kaybetmemizi engelliyor.
+**Depth estimation.** Tek kameradan göreli derinlik için Depth-Anything-V2
+(Small) kullanılıyor. Model GPU'da `float16` ile koşar ve frame başına 0–255
+aralığında bi' relative depth map üretir (255 = en yakın). Engelden kaçınmanın
+tek girdisi bu harita.
 
-## Drone nasıl uçuyor ve engelden kaçıyor
+**Open-vocabulary detection.** Hedef tespiti YOLO-World (`yolov8s-world.pt`) ile.
+Klasik detector'lardan farkı sabit bi' sınıf setine bağlı olmaması: çalışma
+anında `set_classes(["car"])` ile istenen sınıf prompt'lanıyor ve hedef sınıf
+ground station'dan canlı değiştirilebiliyor.
 
-Drone'un dengede durması için Mavic'in hazır PID kontrolcüsünü kullandık. Her
-adımda eğim açılarına bakıp dört motorun gücünü ayarlıyor. Konum için GPS'i
-kapattık, sadece yükseklik bilgisini kullanıyoruz. Yani drone yana kayınca eski
-yerine kendi kendine dönmüyor, çünkü nerede olduğunu bilmiyor.
+> YOLO-World CPU'da koşuyor. GPU'da iken runtime `set_classes()` çağrısı sınıf
+> text-embedding'lerini CPU'da kurup cuda'ya taşımıyor, dolayısıyla `predict()`
+> her frame device-mismatch'le patlayıp sessizce sıfır detection döndürüyor.
+> CPU bunu komple bypass ediyor; latency'yi worker thread soğurduğu için uçuş
+> loop'u etkilenmiyor.
 
-Engelden kaçınma şöyle çalışıyor: derinlik haritasında önce zemini siliyoruz,
-sonra sadece yakın olan kısımları engel sayıyoruz. Eğer önümüz kapalıysa drone en
-boş tarafa doğru yana kayarak geçiyor, gerekirse yavaşlıyor veya biraz yükseliyor.
-Bu kaçınma drone havada beklerken bile açık. Ortalık boşken bir şey yapmıyor ama
-bir şey yaklaşınca kenara çekiliyor.
+**İki tracker.** Detection tek başına kararlı bi' kilit için yetmiyor: CPU'daki
+YOLO saniyede yalnızca birkaç sonuç verir ve frame'ler arası boşluk oluşur. Bu
+boşlukları iki tracker kapatıyor. Biri NCC (normalized cross-correlation) tabanlı
+piksel tracker'ı; hedefin küçük bi' yamasını her frame'de (~3–8 ms) takip eder ve
+multi-scale arama sayesinde araç yaklaşırken büyüyen hedefi de tutar. Diğeri IoU
+multi-target tracker; ham YOLO çıktısını frame'ler boyunca süren `Track`
+kayıtlarına çevirir, EMA smoothing ve hız tabanlı coast ile tek kötü frame'in izi
+öldürmesini engeller. Miss budget kontrol tick'i cinsinden, 8 ms'lik loop'a göre
+~1.5 s tolerans verecek şekilde kalibre edildi.
 
-## Komutlar
+## uçuş ve engelden kaçınma
 
-Drone'a yer istasyonundan komut veriyoruz. Düğmelerle kalkış, iniş, bekleme,
-yaklaşma, etrafında dönme gibi şeyleri yapabiliyoruz. Ayrıca konsola komut da
-yazabiliyoruz. Mesela "takeoff 2" yazınca 2 metreye kalkıyor, "forward 5 0.7"
-yazınca 5 saniye ileri gidiyor, "find araba" yazınca arabayı aramaya başlıyor.
-"abort" yazınca her şeyi bırakıp havada bekliyor.
+Stabilizasyon için Mavic 2 Pro referans PID yapısı kullanılıyor; her tick'te roll,
+pitch, yaw IMU'dan okunup dört rotor itkisi hesaplanıyor. Konum için GPS kapalı,
+yalnızca z (irtifa / barometre vekili) kullanılıyor; yani araç yana strafe atınca
+eski konumuna kendiliğinden dönmez.
 
-## Hedefi arama ve kilitlenme
+Engelden kaçınma depth map üzerinden reaktif çalışır: önce ufuk çizgisi altındaki
+zemin gövde pitch'ine göre maskelenir, sonra yalnızca yakın bant (`NEAR_THRESHOLD`
+üstü) engel sayılır. Tepki en yakın pikselin değerine değil, engelin kapladığı
+alana göre kademeli artar. Yön seçimi follow-the-gap mantığıyla: araç en boş
+sütuna doğru roll'le strafe atarak geçer; bu, "tehditten uzaklaş" yaklaşımının iki
+yanlı engelde yarattığı sign-flip kararsızlığını önler. Gerekirse fren ve alçak
+engel üstünden climb bileşenleri eklenir.
 
-"find araba" dediğimizde drone şu adımları izliyor:
+Kaçınma hover'da bile aktif. Proximity-gated olduğu için boş sahnede sıfır verir,
+yalnızca bi' engel yaklaşınca strafe/climb ile uzaklaşır.
 
-Önce arıyor. Tek bir yerde dönüp durmak yerine, olduğu yerde tam tur dönüp etrafa
-bakıyor, sonra başka bir yöne dönüp biraz ilerliyor ve oradan tekrar bakıyor.
-Ayrıca farklı yüksekliklerde de bakıyor. Böylece tek bir noktadan değil, geniş bir
-alandan tarama yapmış oluyor.
+## komut sistemi (hipervizör)
 
-Bir şey görünce hemen durup kontrol ediyor. Arabayı görür görmez taramayı
-durduruyor, arabayı ortaya alıyor ve birkaç kare boyunca gerçekten orada olduğunu
-doğruluyor. Bu sayede hızlı dönerken bir anlık yanlış görüntüye kanmıyor.
+Tüm yüksek seviye davranış bi' komut kuyruğu ve verb executor'ları üzerinden
+yönetiliyor. Verb seti: `takeoff`, `land`, `hold`, `forward`, `turn`, `climb`,
+`altitude`, `abort`, `look_for`, `approach`, `orbit`. Her tick'te aktif verb bi'
+**ControlIntent** üretir; bu intent eksen-eksen olarak (brake / yaw / climb)
+kaçınmayla merge edilir, yani verb hangi ekseni kaçınmaya bıraktığını bayrakla
+söyler.
 
-Sonra kilitleniyor. Drone olduğu yerde duruyor ve sadece yavaşça dönerek arabayı
-ekranın ortasında tutuyor, üstüne uçmuyor. Bu sırada başka bir komut versek hemen
-ona geçiyor.
+Kilitlenme veya `abort` gibi kendiliğinden bitmeyen durumlar **cooperative
+preemption** ile çalışır: kuyruğa yeni komut gelince mevcut intent ona yer açıp
+devreder. Bu sayede operatör ABORT'a basmadan da yeni komutla kontrolü alabilir.
 
-Eğer aşağıda ararken arabayı hiç bulamazsa drone yukarı çıkıyor. Yaklaşık 8
-metreye dik olarak tırmanıyor ve yukarıdan geniş bir alanı dönerek tarıyor. Orada
-da bulamazsa görevi bitiriyor.
+## hedef arama ve kilitlenme
 
-## Geliştirirken çıkan sorunlar ve nasıl çözdük
+`find <nesne>` (`look_for` verb'ü) şu state machine'i koşar:
 
-Bu projede en çok zaman alan kısım bu oldu. Birçok problemi gerçek uçuş
-kayıtlarına bakarak tek tek bulduk ve düzelttik.
+1. **SEARCH — volume sweep.** Tek noktada dönüp durmak yerine: olduğu yerde tam
+   tur yaw atıp bakınma (SCAN) → yeni bi' heading'e nişan alma (TURN) → yeni bi'
+   vantage'a translate (CRUISE). Her bacakta irtifa band'ları arasında geçer,
+   yani tek bi' halka değil bi' hacim taranır.
+2. **CONFIRM.** Eşleşen detection belirir belirmez sweep durur, hedef ortaya
+   alınıp birkaç frame kararlı kaldığı doğrulanır; böylece hızlı yaw sırasındaki
+   tek frame'lik glimpse kaçmaz.
+3. **LOCK.** Araç olduğu yerde durur ve yalnızca nazik, rate-limited bi' yaw'la
+   hedefi ortada tutar (üstüne uçmaz). Kilit preemptible'dır; başka komut gelince
+   anında devreder.
+4. **HIGH-SWEEP fallback.** Alçak arama süresi dolduğu hâlde hedef hiç
+   bulunmazsa, araç dik tırmanışla yüksek bi' vantage'a (default 8 m, `sweep_alt`
+   ile değişir) çıkar ve geniş alanı yukarıdan tarayan banked bi' orbit atar;
+   orada da bulamazsa görevi kapatır.
 
-İlk başta hiç kutu çizilmiyordu, yani nesne tanıma çalışmıyordu. Sebebi YOLO'nun
-GPU'da çalışırken sınıf isimlerini düzgün ayarlayamamasıydı. YOLO'yu işlemcide
-(CPU) çalıştırınca sorun çözüldü.
+Sağlamlaştırmalar: confidence floor'un altındaki ve mevcut kilitten uzağa
+"teleport" eden detection'lar reddedilir (kenar false-positive'leri eler); NCC
+tracker kilitten saparsa reset edilir; hedef anlık kaybolunca kısa bi' grace
+penceresiyle yeniden yakalanmaya çalışılır.
 
-Sonra hedefi sürekli kaybediyorduk. Bunun bir sebebi takipçinin ayarlarının yanlış
-zaman birimine göre yapılmış olmasıydı, düzelttik. Bir diğer sebebi de kilidin
-yavaş gelen tanıma sonuçlarına bağlı olmasıydı; her karede çalışan görüntü
-takipçisine bağlayınca çok daha kararlı oldu.
+## geliştirme sürecinde çözülen problemler
 
-Bir başka sorun, drone'un ekranın kenarındaki yanlış tanımalara atlamasıydı.
-Düşük güvenli ve hedeften çok uzakta beliren tanımaları görmezden gelince bu
-düzeldi.
+Projenin en çok zaman alan kısmı buydu; problemlerin çoğu gerçek uçuş log'larına
+bakarak tek tek izole edilip çözüldü.
 
-Kilitlendikten sonra hedef yavaş yavaş kenara kayıp kayboluyordu. Sebebi drone'un
-hedefi ortalamak için fazla sert dönmesiydi; dönüş gücünü azaltınca düzeldi.
+- **Hiç box çizilmiyordu:** kök neden YOLO'nun GPU'da runtime `set_classes()`
+  device-mismatch'iydi → detector CPU'ya pinlendi.
+- **Hedef sürekli kaybediliyordu:** tracker miss budget'ı 30 FPS varsayımına
+  göreydi, 125 tick/s'lik loop'a göre yeniden ölçeklendi; ayrıca kilit, frame-frame
+  konum veren NCC tracker'a bağlandı.
+- **Kilit kenardaki false-positive'lere atlıyordu:** confidence floor + continuity
+  (jump) gate + lateral EMA eklendi.
+- **Kilitte hedef frame'den kayıyordu:** yaw gain fazla yüksek olduğundan hedef
+  overshoot ediliyordu; gain düşürülüp deadband genişletildi ve clamp'lendi.
+- **Yüksek irtifada araç takla atıyordu:** yukarıda kameranın gördüğü zemin,
+  avoider tarafından "duvar" sanılıp roll ±3-4'e gidip osilasyonla flip
+  yaratıyordu. Avoidance kapatılmak yerine bank authority sınırlandı; yani kaçınma
+  hâlâ açık ama gövdeyi devirecek kadar yatamıyor.
 
-En son, yukarıda tarama yaparken drone takla atıyordu. Çünkü yukarıdan bakınca
-kamera zemini görüyor ve kaçınma sistemi zemini önündeki bir duvar sanıp çok sert
-yatıyordu. Burada kaçınmayı tamamen kapatmak yerine sadece ne kadar yatabileceğini
-sınırladık. Yani kaçınma hâlâ açık ama drone'u devirecek kadar yatamıyor.
+## donanım kısıtları
 
-## Donanım
+Geliştirme 4 GB VRAM'lı bi' RTX 2050 üzerinde yapıldı ve bu kısıt model
+yerleşimini doğrudan belirledi: depth modeli GPU'da `float16` (~250–400 MB), YOLO
+CPU'da (hem device bug hem ~600 MB VRAM tasarrufu), tüm ağır işler ayrı
+thread'lerde drop-old kuyrukla. Bu sayede 8 ms'lik kontrol loop'u modelin
+latency'sinden etkilenmez.
 
-Projeyi 4 GB ekran kartı belleği olan bir bilgisayarda geliştirdik. Bu bellek az
-olduğu için derinlik modelini ekran kartında yarım hassasiyetle çalıştırdık, nesne
-tanımayı ise işlemcide çalıştırdık. Bu sayede hem belleğe sığdı hem de uçuş döngüsü
-yavaşlamadı.
+## çalıştırma
 
-## Nasıl çalıştırılır
+Önce Webots açılıp dünya yüklenir; `<extern>` controller bağlantı beklemeye
+geçer. Sonra controller başlatılır (`run_controller.ps1`), Webots'a bağlanıp uçuşa
+hazır olur. En son ground station açılır (`viewer.py`) ve komut verilmeye başlanır.
+Detaylı kurulum/kullanım `README.md`'de.
 
-Önce Webots'u açıp dünyayı yüklüyoruz, drone bağlantı beklemeye başlıyor. Sonra
-denetleyiciyi başlatıyoruz, o da Webots'a bağlanıp uçmaya hazır oluyor. En son yer
-istasyonunu açıyoruz ve komut vermeye başlıyoruz. Ayrıntılı kurulum ve kullanım
-adımları README dosyasında var.
+## sonuç ve eksikler
 
-## Sonuç ve eksikler
+Sistem; tek kameradan engelden kaçınma, prompt'lanan hedefi tek başına arama,
+bulunca kararlı kilitlenme ve bulamayınca yukarı çıkıp tarama davranışlarını
+benzetimde sorunsuz yapıyor. İki-process tasarımı ağır algı modelleriyle gerçek
+zamanlı kontrolü aynı anda mümkün kılıyor.
 
-Drone, tek kameradan engelden kaçma, söylediğimiz nesneyi tek başına arama,
-bulduğunda üstüne kilitlenme ve bulamazsa yukarı çıkıp tarama işlerini benzetim
-ortamında başarıyla yapıyor. İki parçalı tasarım sayesinde ağır görüntü işleme ile
-gerçek zamanlı uçuş aynı anda sorunsuz çalışıyor.
+Eksikler de var. Depth relative (metrik değil), bu yüzden yüksek irtifada zemin
+düzlemi engelden tam ayrıştırılamıyor (şimdilik bank authority limitiyle telafi
+ediliyor). GPS pozisyon tutuşu yok, araç strafe atınca eski yerine dönmüyor.
+Detection oranı CPU'daki YOLO ile sınırlı.
 
-Bazı eksikler de var. Derinlik gerçek metre cinsinden değil, sadece neyin daha
-yakın olduğunu söylüyor; bu yüzden yüksekte zemini engelden tam ayıramıyoruz. GPS
-olmadığı için drone yana kayınca eski yerine dönemiyor. Nesne tanıma da işlemcide
-çalıştığı için hızı sınırlı.
-
-İleride zemini yükseklik ve eğime göre daha iyi ayırarak yukarıda da tam güçlü
-kaçınma eklenebilir, hedef bulununca kilitlenmeden önce biraz yaklaşması
-sağlanabilir.
+İleride zemin düzlemi irtifa ve roll'e duyarlı maskelenip yüksek irtifada full
+authority kaçınma eklenebilir, hedef bulununca lock öncesi lockable bi' boyuta
+kadar kontrollü yaklaşma yapılabilir, VLM pilot'un multi-frame reasoning'iyle daha
+karmaşık görev planlaması kurulabilir.
