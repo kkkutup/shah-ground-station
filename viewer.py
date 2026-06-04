@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Live PNG viewer + command console for the Mavic Avoider controller.
-====================================================================
+Live PNG viewer + command console for the Kestrel MK-1 controller.
+==================================================================
 Reads /tmp/mavic_view.png ~30 FPS and shows it in a tkinter window.
 A small entry at the bottom lets you type commands that the controller
 picks up via /tmp/mavic_commands.jsonl.
@@ -220,7 +220,7 @@ class Viewer:
             backend_label = f"{backend.name} · {backend.planner_model}"
         except Exception as e:
             backend_label = f"LLM backend unavailable ({e})"
-        self.root.title(f"Mavic Avoider — Live View + Console  [{backend_label}]")
+        self.root.title(f"Kestrel MK-1 — Live View + Console  [{backend_label}]")
         self.root.configure(bg="#111")
         self.root.geometry("820x600")
 

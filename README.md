@@ -1,4 +1,6 @@
-# SHAH Ground Station
+# Kestrel MK-1
+
+*Autonomous vision-guided drone with a ground station, simulated in Webots.*
 
 A Webots simulation of a **Mavic 2 Pro** quadrotor flown by an autonomous
 perception–and–control stack, paired with a lightweight **ground-control

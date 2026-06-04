@@ -1,5 +1,5 @@
 """
-Hypervisor + command system for the Mavic Avoider.
+Hypervisor + command system for Kestrel MK-1.
 
 A small command queue with executors for primitive verbs. Commands arrive
 from two sources, both feeding the same FIFO queue:

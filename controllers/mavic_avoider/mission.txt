@@ -1,4 +1,4 @@
-# Mavic Avoider — startup mission.
+# Kestrel MK-1 — startup mission.
 # One JSON command per line. Lines starting with '#' are ignored.
 # Loaded eagerly at controller startup; live commands typed in the viewer
 # (or written by the VLM pilot) are appended via /tmp/mavic_commands.jsonl.

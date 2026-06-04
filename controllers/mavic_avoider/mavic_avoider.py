@@ -786,7 +786,7 @@ cv2.putText(_placeholder, "Waiting for first frame...", (40, 120),
 write_view(_placeholder)
 with open("/tmp/mavic_view.html", "w") as _f:
     _f.write(
-        "<!doctype html><html><head><title>Mavic Avoider</title>"
+        "<!doctype html><html><head><title>Kestrel MK-1</title>"
         "<style>body{margin:0;background:#111;text-align:center}"
         "img{max-width:100%;height:auto;image-rendering:pixelated}</style>"
         "<script>setInterval(()=>{document.getElementById('v').src="
