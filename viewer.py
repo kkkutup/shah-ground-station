@@ -57,6 +57,7 @@ LM Studio config via env: LM_STUDIO_URL, LM_STUDIO_MODEL, LM_STUDIO_TIMEOUT.
         /describe the obstacle ahead
 """
 
+import io
 import json
 import os
 import threading
@@ -72,6 +73,7 @@ from vlm_pilot import VlmPilot
 VIEW_PATH      = "/tmp/mavic_view.png"
 RAW_VIEW_PATH  = "/tmp/mavic_raw.png"        # clean camera frame for the VLM
 COMMANDS_PATH  = "/tmp/mavic_commands.jsonl"
+STATUS_PATH    = "/tmp/mavic_status.json"    # telemetry + live detections bus
 REFRESH_MS     = 33                  # ~30 FPS
 INITIAL_ZOOM   = 2.0                 # camera is 400x240; 2x = 800x480 default
 STALE_AFTER_S  = 2.0                 # status bar turns red after this with no new frame
@@ -222,8 +224,14 @@ class Viewer:
         self.root.configure(bg="#111")
         self.root.geometry("820x600")
 
-        self.canvas = tk.Canvas(self.root, bg="#111", highlightthickness=0)
-        self.canvas.pack(fill=tk.BOTH, expand=True)
+        # Main row: live video on the left, GCS control panel on the right.
+        main_row = tk.Frame(self.root, bg="#111")
+        main_row.pack(fill=tk.BOTH, expand=True)
+
+        self.canvas = tk.Canvas(main_row, bg="#111", highlightthickness=0)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self._build_gcs_panel(main_row)
 
         # View status (frame counter, zoom, source size)
         self.status = ttk.Label(self.root, text="waiting for frame...",
@@ -292,6 +300,159 @@ class Viewer:
         self.root.bind("<Configure>", self.on_resize)
 
         self.refresh()
+
+    # ---- GCS control panel ------------------------------------------------
+
+    def _build_gcs_panel(self, parent):
+        """Right-hand ground-control panel: telemetry, live detections, and
+        one-click buttons. Every button just writes the same command verbs you
+        can type in the console (via _emit), so the controller needs no special
+        knowledge of the GUI — same file-bus contract as everything else."""
+        panel = tk.Frame(parent, bg="#161616", width=250)
+        panel.pack(side=tk.RIGHT, fill=tk.Y)
+        panel.pack_propagate(False)   # keep its fixed width regardless of content
+
+        def header(text):
+            tk.Label(panel, text=text, bg="#161616", fg="#0af",
+                     font=("Monospace", 9, "bold"), anchor="w"
+                     ).pack(fill=tk.X, padx=6, pady=(8, 2))
+
+        def btn(par, text, cmd, bg="#2a2a2a"):
+            return tk.Button(par, text=text, command=cmd, bg=bg, fg="#fff",
+                             relief=tk.FLAT, font=("Monospace", 9),
+                             activebackground="#444", activeforeground="#fff")
+
+        header("TELEMETRY")
+        self.tlm = tk.Label(panel, text="(waiting for controller…)",
+                            bg="#161616", fg="#0f0", justify="left", anchor="w",
+                            font=("Monospace", 9))
+        self.tlm.pack(fill=tk.X, padx=6)
+
+        header("DETECTIONS")
+        self.det_text = tk.Text(panel, height=6, bg="#101010", fg="#fd0",
+                                relief=tk.FLAT, font=("Monospace", 9),
+                                state=tk.DISABLED)
+        self.det_text.pack(fill=tk.X, padx=6)
+
+        header("FLIGHT")
+        row = tk.Frame(panel, bg="#161616"); row.pack(fill=tk.X, padx=6)
+        tk.Label(row, text="alt", bg="#161616", fg="#888",
+                 font=("Monospace", 9)).pack(side=tk.LEFT)
+        self.alt_entry = tk.Entry(row, width=4, bg="#222", fg="#fff",
+                                  relief=tk.FLAT, font=("Monospace", 9))
+        self.alt_entry.insert(0, "2.0")
+        self.alt_entry.pack(side=tk.LEFT, padx=(2, 6))
+        btn(row, "Takeoff", self._btn_takeoff, bg="#1d5e1d").pack(
+            side=tk.LEFT, expand=True, fill=tk.X)
+        row2 = tk.Frame(panel, bg="#161616"); row2.pack(fill=tk.X, padx=6, pady=2)
+        btn(row2, "Hold", self._btn_hold).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        btn(row2, "Land", self._btn_land, bg="#5e5a1d").pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        btn(row2, "ABORT", self._btn_abort, bg="#7a1d1d").pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+
+        header("TARGET")
+        self.target_entry = tk.Entry(panel, bg="#222", fg="#fff",
+                                     relief=tk.FLAT, font=("Monospace", 10))
+        self.target_entry.insert(0, "car")
+        self.target_entry.pack(fill=tk.X, padx=6, pady=(0, 2))
+        trow = tk.Frame(panel, bg="#161616"); trow.pack(fill=tk.X, padx=6)
+        btn(trow, "Approach", self._btn_approach, bg="#1d3a5e").pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        btn(trow, "Orbit L", lambda: self._btn_orbit("left"), bg="#1d3a5e").pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        btn(trow, "Orbit R", lambda: self._btn_orbit("right"), bg="#1d3a5e").pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        btn(panel, "Find & Orbit", self._btn_find_orbit, bg="#244a6e").pack(
+            fill=tk.X, padx=6, pady=2)
+
+    # ---- GCS handlers -----------------------------------------------------
+
+    def _emit(self, obj, source="gcs"):
+        """Append a command verb to the bus (like _send_command, but doesn't
+        touch the text-console entry, so buttons don't clobber what you type)."""
+        try:
+            with open(COMMANDS_PATH, "a") as f:
+                f.write(json.dumps(obj) + "\n")
+        except OSError as e:
+            self.set_cmd_status(f"write error: {e}", "#f55")
+            return
+        self.set_cmd_status(
+            f"[{source}] {obj.get('verb')} {obj.get('args', {})}", "#0f0")
+
+    def _target(self):
+        t = self.target_entry.get().strip()
+        if not t:
+            self.set_cmd_status("enter a target name first (e.g. car)", "#fa0")
+        return t
+
+    def _btn_takeoff(self):
+        try:
+            alt = float(self.alt_entry.get())
+        except ValueError:
+            alt = 2.0
+        self._emit({"verb": "takeoff", "args": {"altitude": alt}})
+
+    def _btn_hold(self):
+        self._emit({"verb": "hold", "args": {"seconds": 5}})
+
+    def _btn_land(self):
+        self._emit({"verb": "land", "args": {}})
+
+    def _btn_abort(self):
+        self._emit({"verb": "abort", "args": {}})
+
+    def _btn_approach(self):
+        t = self._target()
+        if t:
+            self._emit({"verb": "approach",
+                        "args": {"description": t, "stop_when": "close"}})
+
+    def _btn_orbit(self, direction):
+        t = self._target()
+        if t:
+            self._emit({"verb": "orbit",
+                        "args": {"description": t, "direction": direction,
+                                 "radius_class": "mid", "timeout": 30}})
+
+    def _btn_find_orbit(self):
+        # Deterministic chain via the hypervisor's command queue: approach runs
+        # to completion (target close), then orbit takes over. No LLM needed.
+        t = self._target()
+        if not t:
+            return
+        self._emit({"verb": "approach",
+                    "args": {"description": t, "stop_when": "close",
+                             "timeout": 12}}, source="find")
+        self._emit({"verb": "orbit",
+                    "args": {"description": t, "direction": "left",
+                             "radius_class": "mid", "timeout": 30}}, source="find")
+
+    def _poll_status(self):
+        """Pull telemetry + detections from the controller's status bus and
+        repaint the GCS panel. Tolerates the file being mid-write or absent."""
+        try:
+            with open(STATUS_PATH, "r") as f:
+                s = json.load(f)
+        except (OSError, ValueError):
+            return
+        self.tlm.configure(text=(
+            f"alt {s.get('alt', 0):.1f}m  tgt {s.get('target_alt', 0):.1f}m\n"
+            f"hdg {s.get('heading', 0):.0f}°  yaw {s.get('yaw_rate', 0):+.2f}\n"
+            f"sev {s.get('sev', 0):.2f}  brk {s.get('brake', 0):.2f}"
+            + ("  !FORCE!" if s.get("force") else "")))
+        dets = s.get("detections", [])
+        self.det_text.configure(state=tk.NORMAL)
+        self.det_text.delete("1.0", tk.END)
+        if dets:
+            for d in dets:
+                lat = d.get("lat", 0.0)
+                side = "L" if lat < -0.2 else ("R" if lat > 0.2 else "C")
+                tid = f"#{d['tid']}" if d.get("tid") is not None else ""
+                self.det_text.insert(
+                    tk.END, f"{d['label']}{tid} {d['conf']:.2f} "
+                            f"{side} {int(d['size'] * 100)}%\n")
+        else:
+            self.det_text.insert(tk.END, "(none — issue a target op)\n")
+        self.det_text.configure(state=tk.DISABLED)
 
     # ---- helpers ----------------------------------------------------------
 
@@ -594,7 +755,14 @@ class Viewer:
                 self.last_update_wall = now
                 self.frame_count += 1
 
-                img = Image.open(VIEW_PATH)
+                # Read the whole file into memory before handing it to PIL —
+                # PIL.Image.open is lazy and keeps the file handle live until
+                # the pixel data is touched. On Windows that handle blocks the
+                # controller's os.replace (WinError 5); on Linux POSIX rename
+                # tolerates the open handle, hence why this only burns Windows.
+                with open(VIEW_PATH, "rb") as _f:
+                    _img_bytes = _f.read()
+                img = Image.open(io.BytesIO(_img_bytes))
                 iw, ih = img.size
 
                 cw = max(1, self.canvas.winfo_width())
@@ -642,6 +810,8 @@ class Viewer:
 
         # Stream pilot ticks into the VLM panel when they fire.
         self._poll_pilot_status()
+        # Refresh GCS telemetry + detections from the status bus.
+        self._poll_status()
 
         self.root.after(REFRESH_MS, self.refresh)
 

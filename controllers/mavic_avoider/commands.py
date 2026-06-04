@@ -77,11 +77,30 @@ class DroneState:
 class ControlIntent:
     forward_speed: float = 0.0           # [-1, 1]; multiplied by MISSION_FORWARD_PITCH
     yaw_rate: float = 0.0                # [-1, 1]; multiplied by INTENT_YAW_GAIN
+    roll_rate: float = 0.0               # [-1, 1]; sideways STRAFE, + = left.
+                                         # Multiplied by INTENT_ROLL_GAIN. Lets a
+                                         # verb command lateral motion (e.g. orbit
+                                         # strafes around a target) — avoidance
+                                         # roll is added on top of this.
     target_altitude: float = 2.0         # absolute meters
     accept_brake: bool = True            # avoidance may reduce forward_speed
     accept_yaw_avoid: bool = True        # avoidance may add a yaw correction
     accept_climb_avoid: bool = True      # avoidance may bias altitude up
+    avoid_authority: float = 1.0         # scales avoidance roll/yaw strength in
+                                         # [0,1]. 1.0 = full. Used to CAP the bank
+                                         # angle in maneuvers where the avoider
+                                         # would otherwise over-roll (e.g. the
+                                         # high-altitude sweep, where the ground
+                                         # in view made it slam roll and flip).
+                                         # Avoidance stays ON — just can't bank
+                                         # hard enough to tip the airframe.
     is_force: bool = False               # bypass ALL avoidance (hard override)
+    preemptible: bool = False            # a holding/idle-ish state that should
+                                         # YIELD to any queued command so the
+                                         # operator can take over without ABORT
+                                         # (see Hypervisor.step cooperative
+                                         # preemption). Default False = run to
+                                         # completion like every other verb.
     status: str = ""                     # one-liner for HUD/log
 
 
@@ -205,9 +224,13 @@ def _exec_abort(cmd, ds):
         target_altitude=cmd.state["altitude"],
         is_force=True,
         accept_brake=False, accept_yaw_avoid=False, accept_climb_avoid=False,
+        preemptible=True,   # hover until the operator's NEXT command arrives,
+                            # which preempts it (see Hypervisor.step). Without
+                            # this, abort stayed active forever and blocked the
+                            # queue — no command after an ABORT would ever run.
         status="ABORT - hover (force)",
     )
-    return intent, False    # never auto-completes; replaced by next command
+    return intent, False    # never auto-completes; preempted by next command
 
 
 # ---- look_for: visually-grounded approach ----------------------------------
@@ -225,10 +248,178 @@ def _exec_abort(cmd, ds):
 # i.e. yaw_rate = -lateral. (The avoidance pipeline uses the OPPOSITE sign
 # because it dodges away from threats.)
 
-LOOK_SCAN_RATE   = 0.3    # rad/s yaw while searching
+LOOK_SCAN_RATE   = 0.3    # rad/s yaw while searching (legacy; see SEARCH_* below)
 LOOK_YAW_GAIN    = 1.2    # how aggressively to centre the target
 LOOK_FORWARD_MAX = 0.6    # peak forward speed when target is dead-centre
 LOOK_CLOSE_FRAC  = 0.25   # bbox area / frame area at which we're "close enough"
+
+# ---- look_for acquire/lock state machine ------------------------------------
+# look_for runs: SEARCH (volume sweep) -> CONFIRM (a glimpse interrupts the
+# sweep; centre & verify the target stays matched before committing, so a
+# 1-frame edge detection during a fast yaw isn't lost) -> LOCK (HALT in place
+# and just yaw to keep the target centred — a stationary lock, not an
+# approach). LOCK is preemptible: it yields to any queued command, so issuing
+# the next op (Orbit/Approach/Hold) takes over without ABORT. If the target is
+# lost in LOCK past a grace window, it drops back to SEARCH to re-acquire.
+CONFIRM_TIME       = 0.4   # s a candidate must stay matched to commit to LOCK
+CONFIRM_CENTER_TOL = 0.5   # |lateral| must be within this to confirm-lock
+HOLD_LOST_GRACE    = 2.0   # s to hover waiting for re-acquire before re-searching
+# Lock-on yaw control. The effective P gain is LOCK_YAW_GAIN × INTENT_YAW_GAIN
+# (1.5); the old 1.2 made it 1.8 vs only 1.0 yaw-rate damping → underdamped, so
+# centering a far/tiny target built yaw momentum, overshot, and flung it off the
+# frame. Keep it GENTLE: just hold the target in frame, don't snap to centre.
+LOCK_CENTER_DEADBAND = 0.15  # within this fraction of centre => good enough, yaw 0
+LOCK_YAW_GAIN        = 0.5   # P gain on lateral (× INTENT_YAW_GAIN downstream)
+LOCK_YAW_MAX         = 0.30  # clamp on the lock yaw command — caps momentum
+
+# High-altitude orbit sweep — escalation when the low volume sweep fails to find
+# the target at all (never locked, search timed out). Climb to a vantage point
+# and fly a banked circle (steady yaw + forward) scanning a wide area from above;
+# give up to idle if still nothing after HIGH_SWEEP_TIMEOUT.
+HIGH_SWEEP_ALT     = 8.0   # m to climb to (operator can override via `sweep_alt`)
+HIGH_SWEEP_YAW     = 0.45  # rad/s orbit yaw (< blur threshold so detection works)
+HIGH_SWEEP_FWD     = 0.35  # forward speed -> circular orbit path
+HIGH_SWEEP_TIMEOUT = 45.0  # s of high orbit before giving up to idle
+HIGH_SWEEP_AVOID_AUTH = 0.4  # cap avoidance bank authority up high (avoidance
+                             # stays on; just can't over-roll into a flip)
+# Robust target selection — the sim's YOLO-World fires spurious low-confidence
+# "car" hits at frame edges that were teleporting the lock around. Reject them:
+LOCK_MIN_CONF      = 0.40  # ignore matches below this confidence
+LOCK_MAX_JUMP      = 0.45  # once locked, reject a match farther than this
+                           # (normalised centre distance) from the current lock
+LOCK_LAT_EMA       = 0.5   # smoothing on the steering lateral (0=raw, →1=sticky)
+
+
+def _match_near(detections, description, ref_xy, frame_w, frame_h,
+                max_jump, min_conf):
+    """Pick the matching detection to steer to.
+
+    Filters by label (substring either way) and a confidence floor. If `ref_xy`
+    (the current lock's normalised centre, components in [-1,1]) is given, picks
+    the candidate NEAREST it within `max_jump` — continuity gating that ignores
+    edge false-positives. With ref_xy=None (not yet locked) picks highest conf.
+    """
+    desc = description.lower()
+    best = None
+    best_key = None
+    for det in detections or []:
+        lab = det.label.lower()
+        if not (desc in lab or lab in desc):
+            continue
+        if det.confidence < min_conf:
+            continue
+        if ref_xy is not None:
+            cxn = (det.x_center - frame_w / 2.0) / (frame_w / 2.0)
+            cyn = (det.y_center - frame_h / 2.0) / (frame_h / 2.0)
+            dist = ((cxn - ref_xy[0]) ** 2 + (cyn - ref_xy[1]) ** 2) ** 0.5
+            if dist > max_jump:
+                continue
+            key = -dist              # nearest to the lock wins
+        else:
+            key = det.confidence     # no lock yet -> most confident wins
+        if best is None or key > best_key:
+            best, best_key = det, key
+    return best
+
+
+def _target_geom(target):
+    """(lateral, size_frac, centred) for a detection/track in its own frame.
+    lateral ∈ [-1,1] (+ = right of centre); size_frac = bbox area / frame area;
+    centred ∈ [0,1] (1 = dead centre)."""
+    lateral   = (target.x_center - target.frame_w / 2.0) / (target.frame_w / 2.0)
+    size_frac = (target.width * target.height) / max(1, target.frame_w * target.frame_h)
+    centred   = max(0.0, 1.0 - abs(lateral))
+    return lateral, size_frac, centred
+
+
+# ---- Search sweep pattern (look_for when the target isn't visible) ----------
+# A static yaw-spin only ever sees the ring visible from ONE point — a target
+# that's occluded (behind a tree/building) or beyond detection range at that
+# spot never enters frame, so the drone can spin forever beside it. With no
+# GPS/position-hold here, we can't fly a surveyed lawnmower; instead we run an
+# open-loop, time-sequenced 3-phase state machine that sweeps a VOLUME:
+#
+#   SCAN   — hover, yaw one full revolution to check every bearing (where most
+#            acquisitions happen). Yaw stays under BLUR_YAW_THRESHOLD (1.0) so
+#            the detector isn't blur-skipped mid-look.
+#   TURN   — re-aim to a fresh heading so the next leg fans out, not retraces.
+#   CRUISE — translate forward to a new vantage point (avoidance fully on).
+#
+# Each completed leg steps the search altitude through a band so the vertical
+# viewpoint also varies (see over/under occluders). The cycle repeats, fanning
+# outward, until YOLO acquires the target or the verb times out.
+SEARCH_SCAN_RATE   = 0.6              # rad/s yaw in SCAN/TURN (< 1.0 blur skip)
+SEARCH_SCAN_REVS   = 1.0             # full look-arounds per SCAN phase
+SEARCH_TURN_RAD    = math.radians(120)  # heading advance between legs
+SEARCH_CRUISE_TIME = 3.0             # s of forward translation per leg
+SEARCH_CRUISE_SPD  = 0.5             # forward speed during CRUISE
+SEARCH_ALT_BANDS   = (0.0, 2.0, -1.0)   # m offsets from base alt, cycled per leg
+SEARCH_MIN_ALT     = 1.0             # floor for the search altitude (never descend
+                                     # into the ground on a low band / pre-takeoff)
+
+SEARCH_SCAN_TIME   = (2.0 * math.pi * SEARCH_SCAN_REVS) / SEARCH_SCAN_RATE
+SEARCH_TURN_TIME   = SEARCH_TURN_RAD / SEARCH_SCAN_RATE
+
+
+def _search_pattern(cmd, ds, base_alt, label, elapsed, timeout):
+    """3-phase volume sweep used while a look_for has no visible target.
+
+    Drives the drone through SCAN -> TURN -> CRUISE legs (see the SEARCH_*
+    block above), advancing through altitude bands each leg. Returns a
+    ControlIntent. Phase/leg state lives in cmd.state under the `srch_` prefix
+    so a re-acquisition can reset it cleanly (see _exec_look_for)."""
+    st = cmd.state
+    if "srch_phase" not in st:
+        st["srch_phase"] = "scan"
+        st["srch_phase_t"] = ds.t
+        st["srch_leg"] = 0
+
+    phase_elapsed = ds.t - st["srch_phase_t"]
+    leg = st["srch_leg"]
+    # Floor at SEARCH_MIN_ALT so a low band (or a look_for issued before takeoff,
+    # base_alt≈0.1) never commands a descent into the ground.
+    alt = max(SEARCH_MIN_ALT, base_alt + SEARCH_ALT_BANDS[leg % len(SEARCH_ALT_BANDS)])
+
+    def _advance(next_phase, bump_leg=False):
+        st["srch_phase"] = next_phase
+        st["srch_phase_t"] = ds.t
+        if bump_leg:
+            st["srch_leg"] = leg + 1
+
+    phase = st["srch_phase"]
+    tag = f"look_for {label!r} [search]"
+    common = dict(target_altitude=alt,
+                  accept_brake=True, accept_climb_avoid=True)
+
+    if phase == "scan":
+        if phase_elapsed >= SEARCH_SCAN_TIME:
+            _advance("turn")
+        return ControlIntent(
+            yaw_rate=SEARCH_SCAN_RATE,
+            accept_yaw_avoid=False,        # own yaw for a clean revolution
+            status=f"{tag} SCAN leg{leg} alt={alt:.1f} ({elapsed:.0f}/{timeout:.0f}s)",
+            **common,
+        )
+
+    if phase == "turn":
+        if phase_elapsed >= SEARCH_TURN_TIME:
+            _advance("cruise")
+        return ControlIntent(
+            yaw_rate=SEARCH_SCAN_RATE,
+            accept_yaw_avoid=False,
+            status=f"{tag} TURN leg{leg} alt={alt:.1f}",
+            **common,
+        )
+
+    # cruise — translate to a new vantage, let avoidance steer us clear
+    if phase_elapsed >= SEARCH_CRUISE_TIME:
+        _advance("scan", bump_leg=True)
+    return ControlIntent(
+        forward_speed=SEARCH_CRUISE_SPD,
+        accept_yaw_avoid=True,
+        status=f"{tag} CRUISE leg{leg} alt={alt:.1f}",
+        **common,
+    )
 
 
 def _best_match(detections, description):
@@ -257,40 +448,204 @@ def _exec_look_for(cmd, ds):
     if "start_t" not in cmd.state:
         cmd.state["start_t"]  = ds.t
         cmd.state["altitude"] = ds.z
+        cmd.state["lf_state"] = "search"
     timeout = float(cmd.args.get("timeout", 60.0))
     elapsed = ds.t - cmd.state["start_t"]
+    base_alt = cmd.state["altitude"]
+    high_alt = float(cmd.args.get("sweep_alt", HIGH_SWEEP_ALT))
 
-    target = _best_match(ds.detections, description)
+    state = cmd.state["lf_state"]
 
-    if target is None:
-        # nothing found this frame -> keep looking. Slow yaw + zero forward.
-        intent = ControlIntent(
-            yaw_rate=LOOK_SCAN_RATE,
-            target_altitude=cmd.state["altitude"],
-            accept_brake=False, accept_yaw_avoid=False,
-            status=f"look_for {description!r}: scanning ({elapsed:.0f}/{timeout:.0f}s)",
-        )
-        return intent, elapsed >= timeout
+    # Frame dims (the NCC tracker and YOLO share the camera).
+    if ds.frame_bgr is not None:
+        frame_h, frame_w = ds.frame_bgr.shape[:2]
+    elif ds.detections:
+        frame_w, frame_h = ds.detections[0].frame_w, ds.detections[0].frame_h
+    else:
+        frame_w, frame_h = 400, 240
 
-    # Target visible -> approach.
-    lateral   = (target.x_center - target.frame_w / 2.0) / (target.frame_w / 2.0)
-    size_frac = (target.width * target.height) / max(1, target.frame_w * target.frame_h)
-    centred   = max(0.0, 1.0 - abs(lateral))      # 1 when centred, 0 at edge
-    yaw_cmd   = max(-1.0, min(1.0, -lateral * LOOK_YAW_GAIN))
-    fwd_cmd   = LOOK_FORWARD_MAX * centred * (1.0 - min(size_frac / LOOK_CLOSE_FRAC, 1.0))
+    # Per-frame signal: NCC PIXEL tracker first (seeded from a YOLO hit), YOLO
+    # as fallback/seed. The tracker yields a fresh bbox EVERY frame, bridging
+    # the gaps between slow CPU-YOLO detections. The YOLO pick is continuity-
+    # gated against the current lock so spurious edge detections can't teleport
+    # it; once we have a lock we only accept a hit NEAR it.
+    ref_xy   = cmd.state.get("lock_xy")
+    yolo_det = _match_near(ds.detections, description, ref_xy,
+                           frame_w, frame_h, LOCK_MAX_JUMP, LOCK_MIN_CONF)
+    if (yolo_det is not None and ds.tracker is not None
+            and getattr(ds.tracker, "is_lost", True)):
+        _seed_tracker_from_detection(ds, yolo_det)
 
-    intent = ControlIntent(
-        forward_speed=fwd_cmd,
-        yaw_rate=yaw_cmd,
-        target_altitude=cmd.state["altitude"],
-        accept_brake=True,            # avoidance can still brake if we're rushing
-        accept_yaw_avoid=False,       # we own yaw while tracking
-        accept_climb_avoid=False,
-        status=(f"look_for {description!r}: lat={lateral:+.2f} "
-                f"size={size_frac*100:.0f}% conf={target.confidence:.2f}"),
-    )
-    complete = (size_frac >= LOOK_CLOSE_FRAC) or (elapsed >= timeout)
-    return intent, complete
+    # Vet the NCC tracker box: on a tiny low-texture target it can drift onto a
+    # background patch at the edge and hijack the lock. If it jumps beyond
+    # LOCK_MAX_JUMP from the current lock, distrust it and reset the tracker.
+    trk = None
+    if ds.tracked_box is not None:
+        x, y, w, h = ds.tracked_box
+        tcx = ((x + w / 2.0) - frame_w / 2.0) / (frame_w / 2.0)
+        tcy = ((y + h / 2.0) - frame_h / 2.0) / (frame_h / 2.0)
+        if ref_xy is None or (((tcx - ref_xy[0]) ** 2
+                               + (tcy - ref_xy[1]) ** 2) ** 0.5) <= LOCK_MAX_JUMP:
+            trk = (tcx, tcy, (w * h) / max(1, frame_w * frame_h))
+        elif ds.tracker is not None:
+            ds.tracker.reset()        # drifted off the lock — drop it
+
+    if trk is not None:
+        cx_n, cy_n, size_frac = trk
+        conf, source = 1.0, "TRK"
+    elif yolo_det is not None:
+        cx_n = (yolo_det.x_center - frame_w / 2.0) / (frame_w / 2.0)
+        cy_n = (yolo_det.y_center - frame_h / 2.0) / (frame_h / 2.0)
+        size_frac = (yolo_det.width * yolo_det.height) / max(1, frame_w * frame_h)
+        conf, source = yolo_det.confidence, "YOLO"
+    else:
+        cx_n = cy_n = size_frac = conf = 0.0
+        source = None
+    has_signal = source is not None
+
+    if has_signal:
+        cmd.state["lock_xy"] = (cx_n, cy_n)        # remember for continuity gate
+        # EMA-smooth the steering signal so one jumpy frame doesn't whip the yaw.
+        lateral = (LOCK_LAT_EMA * cmd.state.get("lat_ema", cx_n)
+                   + (1.0 - LOCK_LAT_EMA) * cx_n)
+        cmd.state["lat_ema"] = lateral
+    else:
+        lateral = 0.0
+
+    def _sweep():
+        return _search_pattern(cmd, ds, base_alt, description, elapsed, timeout)
+
+    def _clear_sweep():
+        for k in ("srch_phase", "srch_phase_t", "srch_leg"):
+            cmd.state.pop(k, None)
+
+    def _drop_lock():
+        # Release the NCC tracker AND the continuity memory so a stale background
+        # patch / position isn't carried into the next acquisition. Also reset
+        # the search escalation so a re-search starts fresh at LOW altitude.
+        if ds.tracker is not None:
+            ds.tracker.reset()
+        cmd.state.pop("lock_xy", None)
+        cmd.state.pop("lat_ema", None)
+        cmd.state["search_mode"] = "low"
+        cmd.state.pop("high_t", None)
+
+    def _continue_search():
+        # No-signal searching behaviour, escalating:
+        #   LOW volume sweep -> (timeout, never locked) HIGH orbit sweep -> give up.
+        # Once we've ever locked we stay LOW (target is known to be nearby), so a
+        # lost lock re-searches the area instead of climbing away.
+        mode = cmd.state.get("search_mode", "low")
+        if mode == "low":
+            if (not cmd.state.get("ever_locked")) and elapsed >= timeout:
+                cmd.state["search_mode"] = "high"   # escalate: find failed
+                cmd.state["high_t"] = ds.t
+                _clear_sweep()
+                mode = "high"
+            else:
+                return _sweep(), False
+        # HIGH orbit sweep. Avoidance stays fully ON (it must — there can be real
+        # obstacles up here), but its bank authority is CAPPED (avoid_authority):
+        # at altitude the ground in view made the avoider slam roll to ±3-4 and
+        # oscillate into a flip. The cap lets it steer/brake but never bank hard
+        # enough to tip over. We also ASCEND STRAIGHT UP first (no forward), so
+        # we don't drive into anything while climbing; only at altitude do we add
+        # the orbital forward motion.
+        high_elapsed = ds.t - cmd.state.get("high_t", ds.t)
+        if high_elapsed >= HIGH_SWEEP_TIMEOUT:
+            return ControlIntent(
+                target_altitude=high_alt, avoid_authority=HIGH_SWEEP_AVOID_AUTH,
+                status=f"look_for {description!r} [HIGH-SWEEP] not found — giving up",
+            ), True
+        if ds.z < high_alt - 1.0:
+            # Ascending — go straight up while yaw-scanning, no forward motion.
+            return ControlIntent(
+                forward_speed=0.0, yaw_rate=HIGH_SWEEP_YAW,
+                target_altitude=high_alt, avoid_authority=HIGH_SWEEP_AVOID_AUTH,
+                accept_climb_avoid=False,   # own the climb to high_alt
+                status=(f"look_for {description!r} [HIGH-SWEEP] ascending "
+                        f"{ds.z:.1f}->{high_alt:.0f}m"),
+            ), False
+        return ControlIntent(
+            forward_speed=HIGH_SWEEP_FWD, yaw_rate=HIGH_SWEEP_YAW,
+            target_altitude=high_alt, avoid_authority=HIGH_SWEEP_AVOID_AUTH,
+            accept_climb_avoid=False,       # hold orbit altitude
+            status=(f"look_for {description!r} [HIGH-SWEEP] orbit alt={high_alt:.0f}m "
+                    f"({high_elapsed:.0f}/{HIGH_SWEEP_TIMEOUT:.0f}s)"),
+        ), False
+
+    def _centering_yaw(lat):
+        # Gentle, rate-limited P term. Wide deadband (keep-in-frame, don't snap),
+        # low gain and a hard clamp so the drone can't build the yaw momentum that
+        # was overshooting and sweeping a far/tiny target off the edge. The main
+        # loop's AVOID_YAW_DAMPING (×yaw_rate) supplies the derivative damping.
+        if abs(lat) < LOCK_CENTER_DEADBAND:
+            return 0.0
+        return max(-LOCK_YAW_MAX, min(LOCK_YAW_MAX, -lat * LOCK_YAW_GAIN))
+
+    # ---- SEARCH: volume sweep, escalating to a high orbit sweep on failure ---
+    if state == "search":
+        if not has_signal:
+            return _continue_search()
+        # Glimpse -> stop sweeping and verify before committing. Hold whatever
+        # altitude we're currently at (low search ground level OR high-sweep
+        # vantage) so confirming up high doesn't snap the drone back down.
+        _clear_sweep()
+        cmd.state["lf_state"] = "confirm"
+        cmd.state["confirm_t"] = ds.t
+        cmd.state["confirm_alt"] = ds.z
+        state = "confirm"
+
+    # ---- CONFIRM: centre the glimpse, require it to persist ------------------
+    if state == "confirm":
+        if not has_signal:
+            cmd.state["lf_state"] = "search"      # false glimpse -> resume sweep
+            _drop_lock()
+            return _continue_search()
+        confirm_alt = cmd.state.get("confirm_alt", base_alt)
+        held = ds.t - cmd.state["confirm_t"]
+        if held >= CONFIRM_TIME and abs(lateral) <= CONFIRM_CENTER_TOL:
+            cmd.state["lf_state"] = "hold"
+            cmd.state["ever_locked"] = True
+            cmd.state["lock_alt"] = ds.z   # freeze at the altitude we locked at
+        return ControlIntent(
+            yaw_rate=_centering_yaw(lateral), target_altitude=confirm_alt,
+            accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
+            status=(f"look_for {description!r} [confirm/{source}] lat={lateral:+.2f} "
+                    f"{held:.1f}/{CONFIRM_TIME:.1f}s"),
+        ), False
+
+    # ---- LOCK: stop translating, hover and keep the target centred ----------
+    # On finding the target the drone HALTS whatever it was doing (no forward
+    # motion) and just yaws to hold it centred — a stationary lock, not an
+    # approach. It stays locked indefinitely and yields to the next command.
+    lock_alt = cmd.state.get("lock_alt", base_alt)
+    if not has_signal:
+        # Lost while locked: hover in place for a grace window, then re-search.
+        cmd.state.setdefault("lost_t", ds.t)
+        lost_for = ds.t - cmd.state["lost_t"]
+        if lost_for >= HOLD_LOST_GRACE:
+            cmd.state["lf_state"] = "search"
+            cmd.state.pop("lost_t", None)
+            _drop_lock()
+            return _continue_search()
+        return ControlIntent(
+            target_altitude=lock_alt, preemptible=True,
+            accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
+            status=(f"look_for {description!r} [LOCKED] reacquiring "
+                    f"{lost_for:.1f}/{HOLD_LOST_GRACE:.1f}s"),
+        ), False
+
+    cmd.state.pop("lost_t", None)
+    return ControlIntent(
+        forward_speed=0.0,            # halted — locked in place, not approaching
+        yaw_rate=_centering_yaw(lateral),   # keep the target centred (the "lock")
+        target_altitude=lock_alt,
+        preemptible=True,             # yield to the operator's next command
+        accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
+        status=(f"look_for {description!r} [LOCKED/{source}] lat={lateral:+.2f} "
+                f"size={size_frac*100:.0f}% conf={conf:.2f}"),
+    ), False
 
 
 # ---- approach: semantic version of look_for with VLM-bearing fallback ------
@@ -479,29 +834,37 @@ def _exec_approach(cmd, ds):
     return intent, elapsed >= timeout
 
 
-# ---- orbit: circle a target ------------------------------------------------
+# ---- orbit: circle a target along its perimeter ----------------------------
 #
 # Args:
-#   description    str   e.g. "house"  (used to keep target framed when YOLO sees it)
-#   direction      str   left | right   left = CCW from above
-#   radius_class   str   near | mid | far   (sets the strafe-tightness)
-#   timeout        float seconds, default 4.0 — burst length; VLM re-emits
+#   description    str   e.g. "house"  — the target to circle and keep in view
+#   direction      str   left | right   strafe sense (left = strafe to drone's left)
+#   radius_class   str   near | mid | far  — distance to hold (via target size)
+#   timeout        float seconds, default 12.0 — burst length; re-emit to continue
 #
-# How it works (single-axis fixed-wing-style):
-#   Forward + yaw at constant rate traces a circle. yaw direction sets the
-#   orbit sense. When YOLO sees the target, we add a centering bias so the
-#   target stays roughly framed instead of drifting away.
+# How it works (true quadcopter orbit, target-watching):
+#   The drone STRAFES sideways (roll) — that lateral motion is what carries it
+#   around the perimeter — while YAWING to keep the target centred in frame, and
+#   nudging FORWARD/BACK to hold the target's on-screen size (== distance) steady.
+#   Strafe = tangential velocity; the centring yaw automatically supplies the
+#   matching turn rate, so the geometry traces a circle around the target with
+#   the camera locked on it the whole way. (The old version did forward+yaw,
+#   which just pivoted in place when forward was braked and never faced the
+#   target.) With no live target it falls back to a blind strafe+drift sweep.
 
-ORBIT_TIMEOUT_DEFAULT     = 4.0
-ORBIT_FORWARD_BY_RADIUS   = {"near": 0.25, "mid": 0.40, "far": 0.60}
-ORBIT_YAW_BY_RADIUS       = {"near": 0.55, "mid": 0.40, "far": 0.30}
-ORBIT_CENTERING_GAIN      = 0.4   # how much YOLO lateral nudges the base yaw
+ORBIT_TIMEOUT_DEFAULT   = 12.0
+ORBIT_STRAFE_BY_RADIUS  = {"near": 0.45, "mid": 0.60, "far": 0.75}  # roll_rate
+ORBIT_SIZE_SETPOINT     = {"near": 0.20, "mid": 0.10, "far": 0.05}  # target frac
+ORBIT_YAW_GAIN          = 1.3    # how hard to yaw to keep the target centred
+ORBIT_RADIUS_GAIN       = 3.0    # fwd/back per unit of size error (radius hold)
+ORBIT_FWD_CLAMP         = 0.4    # cap the radius-hold forward/back command
 
 
 def _exec_orbit(cmd, ds):
     if "start_t" not in cmd.state:
-        cmd.state["start_t"]  = ds.t
-        cmd.state["altitude"] = ds.z
+        cmd.state["start_t"]      = ds.t
+        cmd.state["altitude"]     = ds.z
+        cmd.state["last_lateral"] = 0.0
 
     description  = (cmd.args.get("description") or "").strip()
     direction    = (cmd.args.get("direction") or "left").strip().lower()
@@ -509,50 +872,61 @@ def _exec_orbit(cmd, ds):
     timeout      = float(cmd.args.get("timeout", ORBIT_TIMEOUT_DEFAULT))
     elapsed      = ds.t - cmd.state["start_t"]
 
-    base_fwd = ORBIT_FORWARD_BY_RADIUS.get(radius_class, ORBIT_FORWARD_BY_RADIUS["mid"])
-    base_yaw = ORBIT_YAW_BY_RADIUS.get(radius_class, ORBIT_YAW_BY_RADIUS["mid"])
-    if direction in ("right", "cw", "clockwise"):
-        base_yaw = -base_yaw
+    strafe_mag = ORBIT_STRAFE_BY_RADIUS.get(radius_class, ORBIT_STRAFE_BY_RADIUS["mid"])
+    size_set   = ORBIT_SIZE_SETPOINT.get(radius_class, ORBIT_SIZE_SETPOINT["mid"])
+    # direction "left" strafes to the drone's LEFT (roll_rate positive). "right"
+    # strafes right. Either traces the perimeter; the sense is just which way.
+    strafe = strafe_mag if direction not in ("right", "cw", "clockwise") else -strafe_mag
 
-    # Centering bias: prefer the tracker's per-frame lock (always current);
-    # fall back to YOLO (latest detection, may be 1-2 ticks stale).
-    yaw = base_yaw
+    if ds.frame_bgr is not None:
+        frame_h, frame_w = ds.frame_bgr.shape[:2]
+    elif ds.detections:
+        frame_w, frame_h = ds.detections[0].frame_w, ds.detections[0].frame_h
+    else:
+        frame_w, frame_h = 640, 480
+
+    # Acquire the target signal: tracker lock first (per-frame fresh), else YOLO.
+    lateral = size_frac = None
     tag = ""
-
     if description:
-        if ds.frame_bgr is not None:
-            frame_h, frame_w = ds.frame_bgr.shape[:2]
-        elif ds.detections:
-            frame_w = ds.detections[0].frame_w
-            frame_h = ds.detections[0].frame_h
-        else:
-            frame_w, frame_h = 640, 480
-
-        # Try the tracker first.
-        lateral = None
         if ds.tracked_box is not None:
-            lateral, _ = _track_to_normalized(ds.tracked_box, frame_w, frame_h)
-            tag = f" [TRK lat={lateral:+.2f}]"
+            lateral, size_frac = _track_to_normalized(ds.tracked_box, frame_w, frame_h)
+            tag = f" [TRK lat={lateral:+.2f} sz={size_frac*100:.0f}%]"
         else:
             yolo_target = _best_match(ds.detections, description)
             if yolo_target is not None:
-                lateral = (yolo_target.x_center - frame_w / 2.0) / (frame_w / 2.0)
-                # Seed the tracker so subsequent frames stay on the closed loop.
+                lateral   = (yolo_target.x_center - frame_w / 2.0) / (frame_w / 2.0)
+                size_frac = (yolo_target.width * yolo_target.height) / max(1, frame_w * frame_h)
                 if ds.tracker is not None:
                     _seed_tracker_from_detection(ds, yolo_target)
-                tag = f" [YOLO lat={lateral:+.2f}]"
+                tag = f" [YOLO lat={lateral:+.2f} sz={size_frac*100:.0f}%]"
 
-        if lateral is not None:
-            yaw = base_yaw + (-lateral * ORBIT_CENTERING_GAIN)
-            yaw = max(-1.0, min(1.0, yaw))
+    if lateral is not None:
+        # Locked on: yaw to centre the target, hold radius via its size.
+        cmd.state["last_lateral"] = lateral
+        yaw = max(-1.0, min(1.0, -lateral * ORBIT_YAW_GAIN))
+        size_err = size_frac - size_set            # +ve => too close => back off
+        fwd = max(-ORBIT_FWD_CLAMP, min(ORBIT_FWD_CLAMP, -size_err * ORBIT_RADIUS_GAIN))
+        status = (f"orbit {description!r} dir={direction} r={radius_class}{tag} "
+                  f"{elapsed:.1f}/{timeout:.1f}s")
+    else:
+        # No live target — keep strafing (so it still sweeps) and yaw gently back
+        # toward where the target last was, to re-acquire it.
+        last = cmd.state["last_lateral"]
+        yaw = max(-1.0, min(1.0, -last * ORBIT_YAW_GAIN * 0.6)) if last else 0.0
+        fwd = 0.0
+        status = (f"orbit {description or '<no target>'!r} [SEARCH] dir={direction} "
+                  f"r={radius_class} {elapsed:.1f}/{timeout:.1f}s")
 
     intent = ControlIntent(
-        forward_speed=base_fwd,
+        forward_speed=fwd,
         yaw_rate=yaw,
+        roll_rate=strafe,
         target_altitude=cmd.state["altitude"],
-        accept_brake=True, accept_yaw_avoid=False, accept_climb_avoid=False,
-        status=(f"orbit {description or '<no target>'!r} dir={direction} "
-                f"r={radius_class}{tag} {elapsed:.1f}/{timeout:.1f}s"),
+        # Orbit owns all axes — avoidance roll/brake would fight the strafe and
+        # radius-hold, so they're disabled for the duration of the burst.
+        accept_brake=False, accept_yaw_avoid=False, accept_climb_avoid=False,
+        status=status,
     )
     return intent, elapsed >= timeout
 
@@ -709,12 +1083,20 @@ class Hypervisor:
                     self._active = self._queue.get_nowait()
                     print(f"[hypervisor] activate: {self._active.verb} {self._active.args}")
                 except queue.Empty:
+                    # Idle hover STILL avoids obstacles. compute_avoidance() is
+                    # proximity-gated — it returns all-zeros until an obstacle
+                    # occupies enough of the view (severity > 0), so leaving these
+                    # on doesn't make a calm hover drift on detector noise; it only
+                    # kicks in when something actually gets close. accept_brake is a
+                    # no-op at zero forward speed but kept on for symmetry; the
+                    # meaningful ones at hover are the roll/yaw strafe and climb,
+                    # which back the drone away from / over a near obstacle.
                     return ControlIntent(
                         target_altitude=ds.z,
-                        accept_brake=False,
-                        accept_yaw_avoid=False,
-                        accept_climb_avoid=False,
-                        status="idle (queue empty)",
+                        accept_brake=True,
+                        accept_yaw_avoid=True,
+                        accept_climb_avoid=True,
+                        status="idle (hover + avoid)",
                     )
 
             cmd = self._active
@@ -722,6 +1104,13 @@ class Hypervisor:
             intent, complete = executor(cmd, ds)
             if cmd.priority == "force":
                 intent.is_force = True
+
+            # Cooperative preemption: a command in an interruptible holding
+            # state (e.g. look_for's HOLD) yields to any queued command so the
+            # operator can take over (Orbit/Approach/Hold) without an ABORT.
+            if intent.preemptible and not complete and not self._queue.empty():
+                print(f"[hypervisor] preempt {cmd.verb}: queued command waiting")
+                complete = True
 
             if complete:
                 print(f"[hypervisor] complete: {cmd.verb} {cmd.args}")

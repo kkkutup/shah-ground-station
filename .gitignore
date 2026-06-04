@@ -1,6 +1,21 @@
+# Python
 venv/
 __pycache__/
-.claude/
-.idea/
+*.pyc
+*.pyo
+
+# Environment / secrets
 .env
 .env.local
+
+# Editor / IDE / assistant state
+.idea/
+.vscode/
+.claude/
+
+# Webots project user state
+worlds/.*.wbproj
+
+# Runtime artifacts (logs, camera/IPC dumps)
+controller.log
+*.log

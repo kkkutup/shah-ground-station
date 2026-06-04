@@ -40,7 +40,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from models import load_models                  # YOLO-World + Depth Anything V2
+from models import load_models, YOLO_DEVICE      # YOLO-World + Depth Anything V2
 from target_tracker import TargetTracker         # ~3-8 ms/frame NCC pixel
                                                  # tracker — single locked bbox
                                                  # for approach/orbit pursuit.
@@ -81,9 +81,27 @@ MISSION_FORWARD_PITCH = -4.0   # aggressive forward dive at speed 1.0
                                # (was -1.5 in Webots reference)
 
 # ---- Depth-based avoidance ----
-# Depth values are uint8 [0-255]. Higher = closer (Depth Anything V2 output
-# is normalised so the brightest pixels are nearest the camera).
-NEAR_THRESHOLD       = 75      # depth < this is "far enough, ignore"
+# Depth values are uint8 [0-255]. Higher = closer. CRUCIAL: Depth Anything V2
+# output is RELATIVE and re-normalised every frame — the nearest object in
+# view is ~255 even in an otherwise empty scene. So peak depth is a useless
+# "is something close" signal (it's almost always maxed). We instead engage on
+# the AREA of the view occupied by near pixels: a distant tree lights up a few
+# pixels; a wall you're about to hit lights up a big chunk of the frame.
+NEAR_THRESHOLD       = 140     # relative-depth cutoff. Only the nearest band
+                               # of the per-frame depth counts as a candidate
+                               # obstacle (was 75 — far too permissive, which
+                               # combined with peak-depth gating made the drone
+                               # react to everything).
+ENGAGE_AREA_FRAC     = 0.045   # avoidance stays OFF until near pixels exceed
+                               # this fraction of the active (non-ground) view.
+                               # Below it the drone flies its commanded path
+                               # undisturbed — no twitching at distant scenery.
+FULL_AREA_FRAC       = 0.32    # near pixels at/above this fraction of the view
+                               # = full-strength ("sharp") avoidance. Between
+                               # ENGAGE and FULL the response ramps linearly.
+LATERAL_DEADBAND     = 0.08    # ignore centroid offsets this small — stops the
+                               # airframe twitching when the obstacle is roughly
+                               # centred but noisy.
 GROUND_MASK_FRAC     = 0.45    # fallback ground-mask fraction when we don't
                                # have a horizon estimate (e.g. depth_map size
                                # changes mid-flight). Pitch-aware logic in
@@ -106,31 +124,65 @@ BLUR_YAW_THRESHOLD   = 1.0     # rad/s — skip YOLO submission when the body
 # while still pointing along its commanded direction. Yaw avoidance is left
 # in but small, as a tiny last-resort correction when the obstacle is too
 # wide to strafe past.
-AVOID_ROLL_GAIN      = 6.0     # primary lateral dodge. Positive roll
-                               # banks LEFT → drone strafes LEFT.
+AVOID_ROLL_GAIN      = 4.0     # primary lateral dodge. Positive roll
+                               # banks LEFT → drone strafes LEFT. (Was 6.0 —
+                               # produced ±3.8 roll disturbances that dwarfed
+                               # the stabiliser and slammed the airframe over.)
+AVOID_ROLL_CLAMP     = 3.0     # hard ceiling on |roll disturbance| after
+                               # smoothing. The stabiliser's own roll term is
+                               # ~1.8 at a steep bank, so 3.0 is a firm dodge
+                               # without the airframe flipping past recovery.
+AVOID_SMOOTH         = 0.65    # EMA retention on the roll/yaw avoidance
+                               # command: smoothed = 0.65·prev + 0.35·new.
+                               # The per-frame depth centroid is noisy and
+                               # flips sides frame-to-frame; feeding that raw
+                               # to roll caused the +3/-3 oscillation that
+                               # crashed the drone. ~3-frame time constant
+                               # keeps the dodge committed and smooth while
+                               # still engaging fast on a real obstacle.
+                               # Lower = sharper/twitchier, higher = calmer.
 AVOID_YAW_GAIN       = 0.8     # tiny residual yaw bias toward open space —
                                # small enough that a dodge doesn't rotate
                                # the drone's path permanently.
 AVOID_YAW_DAMPING    = 1.0     # subtract this × yaw_rate from yaw command
                                # — kills the left-right oscillation when the
                                # drone overshoots an obstacle.
-AVOID_BRAKE_MAX      = 0.25    # cap forward-speed reduction at 25%. With
-                               # roll-based avoidance the drone's heading
-                               # stays straight, so we don't need to slow
-                               # down as much — the sideways slide carries it
-                               # past the obstacle while it keeps cruising.
+AVOID_BRAKE_MAX      = 0.50    # cap forward-speed reduction at 50% at full
+                               # severity. Now that avoidance only fires on a
+                               # genuinely-blocked view, slowing the forward
+                               # dive while banking hard buys time to clear the
+                               # obstacle instead of diving into it. Scaled by
+                               # severity, so light obstacles barely brake.
 AVOID_CLIMB_GAIN     = 0.04    # m / step that target_altitude shifts when
                                # vertical avoidance is active
-DEAD_AHEAD_BIAS      = 0.55    # if obstacle is within ±5% of frame center
-                               # AND close, force this much lateral_offset
-                               # to commit to a side. Now drives roll (not
-                               # yaw) — drone banks decisively one way
-                               # instead of dribbling along the centerline.
+
+# ---- Follow-the-gap steering ----
+# We steer TOWARD the clearest image column, not away from the danger centroid.
+# The centroid approach crashes on two obstacles (e.g. two trees): the centroid
+# lands in the safe gap between them and flips side-to-side as the trunks trade
+# weight, whipping roll ±3. Gap-finding aims at the actual opening instead.
+GAP_SMOOTH_FRAC      = 0.10    # moving-average kernel width (fraction of frame
+                               # width) applied to the per-column danger profile
+                               # so a 1-px notch isn't read as a gap and nearby
+                               # blobs merge into one obstacle.
+CENTER_BIAS          = 0.30    # how strongly to prefer gaps near the current
+                               # heading over gaps at the frame edge. Small: the
+                               # column-danger term still decides WHETHER a
+                               # column is open; this only breaks ties toward
+                               # centre (fly straight through a centred gap
+                               # instead of strafing to an edge). Raise to make
+                               # it commit harder to straight-ahead; lower to let
+                               # it strafe to side gaps more readily.
 
 # ---- Hypervisor / command system ----
 INTENT_YAW_GAIN      = 1.5     # max yaw_disturbance from intent.yaw_rate=1
                                # (matches the reference controller's keyboard
                                # turn rate of ±1.3)
+INTENT_ROLL_GAIN     = 3.0     # max roll (strafe) disturbance from
+                               # intent.roll_rate=1. Used by orbit to slide
+                               # sideways around a target. Comparable to the
+                               # avoidance roll scale so a strafe feels as
+                               # responsive as a dodge.
 LIVE_COMMANDS_PATH   = "/tmp/mavic_commands.jsonl"
 MISSION_PATH         = os.path.join(os.path.dirname(__file__), "mission.txt")
 
@@ -146,21 +198,16 @@ DRAW_HEATMAP_ALPHA   = 0.45    # blend factor for depth heatmap on camera frame
 # LOAD MODELS *FIRST* (Webots stays paused until Robot() is constructed)
 # =============================================================================
 
-print("[mavic_avoider] Loading Depth Anything V2 + YOLO (informational)...")
+print("[mavic_avoider] Loading Depth Anything V2 + YOLO-World...")
 yolo_model, depth_pipe = load_models()
 
-print(f"[mavic_avoider] Loading YOLO-World ({WORLD_MODEL_NAME}) for look_for...")
-try:
-    world_model = YOLOWorld(WORLD_MODEL_NAME)
-    # Pin to CPU. The depth model owns the GPU on this 4GB card; letting
-    # ultralytics auto-select would put YOLO-World on cuda:0 too and OOM
-    # the moment both are warmed up.
-    world_model.to("cpu")
-    print("[mavic_avoider] YOLO-World loaded on CPU.")
-except Exception as _e:
-    world_model = None
-    print(f"[mavic_avoider] !! YOLO-World failed to load: {_e}\n"
-          f"   look_for verb will be a no-op. Other verbs unaffected.")
+# Reuse the YOLO-World instance from load_models() as the look_for detector
+# instead of loading a second copy — a second model would just sit idle on the
+# GPU eating VRAM. The detection worker re-sets the class vocabulary per
+# request (set_classes), so the fixed YOLO_CLASSES baked in at load time is
+# only a default. Device follows models.YOLO_DEVICE (GPU by default).
+world_model = yolo_model
+print(f"[mavic_avoider] YOLO-World ready on {YOLO_DEVICE} for look_for.")
 
 print("[mavic_avoider] Models loaded. Initialising Webots devices.")
 
@@ -310,8 +357,18 @@ print(f"[mavic_avoider] Hypervisor ready. "
 #                       blur-skips and one-frame detector dropouts. Used as
 #                       last_detections for executors + overlay.
 PIXEL_TRACKER     = TargetTracker()
-DETECTION_TRACKER = DetectionTracker()
-print("[mavic_avoider] Trackers ready: NCC pixel tracker + IoU detection tracker.")
+# miss_budget is in CONTROL TICKS, not detector frames. This loop steps every
+# basic_step ms (8 ms → 125 ticks/s), but a coast tick only happens when YOLO
+# has no fresh output. On CPU, YOLO-World runs ~3-8 fps and is blur-skipped
+# while yawing, so the gap between detections is often 200-500 ms. The library
+# default of 30 ticks (~240 ms here) expires the track inside that gap and the
+# box flickers/vanishes. Budget ~1.5 s of coast so a real target survives the
+# slow detection cadence; vel_decay still freezes a coasting box in place after
+# ~0.25 s, so the extra budget holds position rather than drifting off-screen.
+_DET_MISS_BUDGET  = max(30, int(round(1.5 / (basic_step / 1000.0))))   # ~187 @ 8 ms
+DETECTION_TRACKER = DetectionTracker(miss_budget=_DET_MISS_BUDGET)
+print(f"[mavic_avoider] Trackers ready: NCC pixel tracker + IoU detection tracker "
+      f"(miss_budget={_DET_MISS_BUDGET} ticks @ {basic_step} ms).")
 
 # =============================================================================
 # OBSTACLE AVOIDANCE — DEPTH-ONLY, CONTINUOUS PROPORTIONAL
@@ -368,7 +425,11 @@ def compute_avoidance(depth_map, target_w, target_h, ground_y=None):
           yaw_cmd       — float, positive = yaw LEFT (CCW), in approx [-AVOID_YAW_GAIN, +AVOID_YAW_GAIN]
           climb_cmd     — float, positive = climb, in approx [-1, +1] (scaled by gain at apply time)
           brake_factor  — float in [0, 1], how much to reduce forward speed
-          max_danger    — float in [0, 1], normalised closeness of nearest obstacle
+          max_danger    — float in [0, 1], avoidance SEVERITY (area-based engagement,
+                          0 = calm, 1 = full sharp dodge). Kept under this key for the
+                          overlay/HUD which scale the arrow by it.
+          danger_frac   — float in [0, 1], raw fraction of the active view occupied by
+                          near pixels (the signal severity is derived from; for tuning)
           centroid_xy   — (x, y) in target camera coords, for drawing the avoidance arrow
           danger_mask   — uint8 array same size as depth_map, the active obstacle pixels (for heatmap)
     """
@@ -379,6 +440,7 @@ def compute_avoidance(depth_map, target_w, target_h, ground_y=None):
             "climb_cmd":    0.0,
             "brake_factor": 0.0,
             "max_danger":   0.0,
+            "danger_frac":  0.0,
             "raw_max":      0,
             "centroid_xy":  None,
             "danger_mask":  None,
@@ -398,74 +460,94 @@ def compute_avoidance(depth_map, target_w, target_h, ground_y=None):
     masked = depth_map.copy()
     masked[gy:, :] = 0
 
-    # 2. Threshold: keep only pixels closer than NEAR_THRESHOLD.
+    # 2. Threshold: keep only the nearest band (pixels >= NEAR_THRESHOLD).
     danger = np.where(masked >= NEAR_THRESHOLD,
                       masked.astype(np.float32) - NEAR_THRESHOLD,
                       0.0)
 
     raw_max = int(masked.max())
 
+    # 3. Engagement by AREA, not by peak depth (see NEAR_THRESHOLD comment).
+    #    severity ramps 0 → 1 across [ENGAGE_AREA_FRAC, FULL_AREA_FRAC] of the
+    #    active (above-ground) view. Below ENGAGE the drone stays calm and flies
+    #    its commanded path; at/above FULL it dodges at full ("sharp") strength.
+    active_area = max(1, gy * w_d)
+    near_count  = int((danger > 0.0).sum())
+    danger_frac = near_count / active_area
+
+    severity = ((danger_frac - ENGAGE_AREA_FRAC)
+                / max(1e-6, FULL_AREA_FRAC - ENGAGE_AREA_FRAC))
+    severity = float(np.clip(severity, 0.0, 1.0))
+
     total_weight = danger.sum()
-    if total_weight < 1.0:   # nothing close enough
+    if severity <= 0.0 or total_weight < 1.0:   # not blocked enough — stay calm
         return {
             "yaw_cmd":      0.0,
             "roll_cmd":     0.0,
             "climb_cmd":    0.0,
             "brake_factor": 0.0,
             "max_danger":   0.0,
+            "danger_frac":  danger_frac,
             "raw_max":      raw_max,
             "centroid_xy":  None,
             "danger_mask":  danger.astype(np.uint8),
         }
 
-    # 3. Weighted centroid of the danger map.
-    ys, xs = np.indices(danger.shape)
-    cx_d = float((xs * danger).sum() / total_weight)
-    cy_d = float((ys * danger).sum() / total_weight)
+    # 4. FOLLOW-THE-GAP lateral steering. Steering away from the danger centroid
+    #    fails with obstacles on both sides (two trees): the centroid sits in the
+    #    safe gap between them and flips side-to-side as the trunks trade weight,
+    #    whipping roll ±3 into a crash. Instead, steer TOWARD the clearest column.
+    col_danger = danger.sum(axis=0)                    # (w_d,) how blocked each col
+    k = max(3, int(w_d * GAP_SMOOTH_FRAC))             # smooth: merge blobs, kill
+    kernel = np.ones(k, dtype=np.float32) / k          # 1-px notches
+    col_s = np.convolve(col_danger, kernel, mode="same")
 
-    # 4. Map back to camera-frame coords for visualisation.
-    cx_t = cx_d * (target_w / w_d)
+    center  = (w_d - 1) / 2.0
+    xs_cols = np.arange(w_d, dtype=np.float32)
+    # Cost = column blockage (normalised) + a gentle centre-pull so a centred gap
+    # (fly straight between two trees) wins over a wild strafe to an edge. The
+    # blockage term still decides whether a column is actually open; the pull
+    # only breaks ties toward the current heading.
+    col_norm   = col_s / max(1e-6, float(col_s.max()))
+    center_pen = ((xs_cols - center) / center) ** 2 * CENTER_BIAS
+    target_x   = float(np.argmin(col_norm + center_pen))
+
+    # gap_offset > 0 → clearest path is RIGHT of centre. Moving toward it means
+    # banking RIGHT (negative roll), so the steering term is its negation.
+    gap_offset = (target_x - center) / center          # ∈ [-1, 1]
+    if abs(gap_offset) < LATERAL_DEADBAND:
+        gap_offset = 0.0
+    steer = -gap_offset                                # +steer = bank/strafe LEFT
+
+    # 5. Vertical: climb over low obstacles. Row-centroid of the danger band;
+    #    a gentle bias, not the primary axis.
+    row_danger = danger.sum(axis=1)
+    rw = float(row_danger.sum())
+    ys_rows = np.arange(h_d, dtype=np.float32)
+    cy_d = float((ys_rows * row_danger).sum() / rw) if rw > 0.0 else h_d / 2.0
     cy_t = cy_d * (target_h / h_d)
-
-    # 5. Lateral offset → yaw command.
-    #    cx_t > target_w/2 (obstacle on RIGHT) → vertical_offset > 0.
-    #    To DODGE we yaw LEFT (yaw_disturbance > 0 in the reference convention).
-    #    So yaw_cmd = +lateral_offset, NOT -lateral_offset (was inverted).
-    lateral_offset = (cx_t - target_w / 2.0) / (target_w / 2.0)   # ∈ [-1, 1]
-
-    max_danger = float(danger.max() / max(1.0, 255.0 - NEAR_THRESHOLD))
-    max_danger = min(max_danger, 1.0)
-
-    # Dead-ahead tiebreaker: if obstacle is essentially centred, force a
-    # bias so the drone commits to one side instead of dribbling along
-    # the centerline.
-    if abs(lateral_offset) < 0.05 and max_danger > 0.4:
-        lateral_offset = DEAD_AHEAD_BIAS
-
-    # 6. Vertical offset → climb command.
-    #    cy_t > target_h/2 means obstacle is in the LOWER half of the image
-    #    (closer to ground/horizon). To dodge we want to CLIMB OVER it, so
-    #    climb_cmd should be POSITIVE. Was inverted (caused continuous descent).
     vertical_offset = (cy_t - target_h / 2.0) / (target_h / 2.0)  # ∈ [-1, 1]
-    # Don't ever auto-DESCEND for obstacles above us — descending is closer to
-    # the ground anyway, so for tall obstacles we just yaw around.
-    climb_cmd = max(0.0, vertical_offset) * max_danger
+    climb_cmd = max(0.0, vertical_offset) * severity
 
-    # Roll is the primary lateral dodge. Same sign as the yaw convention:
-    # positive lateral_offset (obstacle on RIGHT) → positive roll → drone
-    # banks left and strafes left. max_danger gates intensity so distant
-    # threats only nudge it.
-    roll_cmd = lateral_offset * max_danger * AVOID_ROLL_GAIN
-    yaw_cmd  = lateral_offset * max_danger * AVOID_YAW_GAIN
+    # 6. Severity gates intensity: distant/small obstacles (low danger_frac)
+    #    barely nudge; a view-filling obstacle gets the full sharp dodge. Roll is
+    #    the primary lateral axis; yaw is a small bias.
+    roll_cmd = steer * severity * AVOID_ROLL_GAIN
+    yaw_cmd  = steer * severity * AVOID_YAW_GAIN
+
+    # Arrow/HUD: point toward the steering target (the gap) at mid-height, so the
+    # overlay shows where the drone is trying to GO, not where the obstacle is.
+    cx_t = target_x * (target_w / w_d)
 
     return {
         "yaw_cmd":      yaw_cmd,
         "roll_cmd":     roll_cmd,
         "climb_cmd":    climb_cmd,
-        "brake_factor": min(max_danger, AVOID_BRAKE_MAX),
-        "max_danger":   max_danger,
+        "brake_factor": severity * AVOID_BRAKE_MAX,
+        "max_danger":   severity,        # HUD/arrow "danger" indicator (0..1)
+        "danger_frac":  danger_frac,
         "raw_max":      raw_max,
-        "centroid_xy":  (cx_t, cy_t),
+        "centroid_xy":  (cx_t, target_h / 2.0),
         "danger_mask":  danger.astype(np.uint8),
     }
 
@@ -565,18 +647,136 @@ def render_overlay(frame_bgr, avoid, depth_map, status_lines,
     return out
 
 
+def _atomic_png_write(tmp_path, dst_path, img):
+    """cv2.imwrite + os.replace, with a brief retry loop on Windows.
+
+    On Linux POSIX rename is atomic even while a reader has the destination
+    open. On Windows, the same os.replace fails with WinError 5 if anything
+    momentarily holds either file — most commonly Defender's on-write scan
+    or a viewer that hasn't yet released its read handle. The retry loop
+    rides through those brief locks (typical: <100 ms) without crashing the
+    whole controller."""
+    import time as _t
+    cv2.imwrite(tmp_path, img)
+    delay = 0.01
+    for _ in range(6):    # ~0.01 + 0.02 + 0.04 + 0.08 + 0.16 + 0.32 ≈ 0.63 s
+        try:
+            os.replace(tmp_path, dst_path)
+            return
+        except PermissionError:
+            _t.sleep(delay)
+            delay *= 2
+    os.replace(tmp_path, dst_path)   # final attempt; let the error surface
+
+
 def write_view(img):
-    """Atomic PNG write so feh / the viewer never see a half-written file."""
-    cv2.imwrite("/tmp/mavic_view.tmp.png", img)
-    os.replace("/tmp/mavic_view.tmp.png", "/tmp/mavic_view.png")
+    _atomic_png_write("/tmp/mavic_view.tmp.png", "/tmp/mavic_view.png", img)
 
 
 def write_raw(img):
     """Atomic write of the raw camera frame — no heatmap, no HUD.
     Consumed by the viewer's VLM visual queries (`/`-prefix in the entry box)
     so SmolVLM2 sees the actual scene instead of our colored overlays."""
-    cv2.imwrite("/tmp/mavic_raw.tmp.png", img)
-    os.replace("/tmp/mavic_raw.tmp.png", "/tmp/mavic_raw.png")
+    _atomic_png_write("/tmp/mavic_raw.tmp.png", "/tmp/mavic_raw.png", img)
+
+
+# ---- Status bus: telemetry + live detections for the GCS GUI ----------------
+# The viewer (ground control) polls this small JSON file to drive its telemetry
+# readout and detections list, and to colour the connection state. Written by
+# the viz worker so the control loop never touches disk for it.
+STATUS_PATH = "/tmp/mavic_status.json"
+
+
+def _atomic_json_write(obj, dst_path=STATUS_PATH):
+    import json as _json
+    import time as _t
+    tmp = dst_path + ".tmp"
+    with open(tmp, "w") as f:
+        _json.dump(obj, f)
+    delay = 0.01
+    for _ in range(6):
+        try:
+            os.replace(tmp, dst_path)
+            return
+        except PermissionError:
+            _t.sleep(delay)
+            delay *= 2
+    os.replace(tmp, dst_path)
+
+
+def detections_to_json(detections, frame_w, frame_h):
+    """Serialize tracker/YOLO detections into the compact form the GUI shows:
+    label, confidence, lateral position (−1 left … +1 right) and size fraction."""
+    out = []
+    for det in (detections or []):
+        fw = getattr(det, "frame_w", frame_w) or frame_w
+        fh = getattr(det, "frame_h", frame_h) or frame_h
+        lateral = (det.x_center - fw / 2.0) / (fw / 2.0) if fw else 0.0
+        size = (det.width * det.height) / max(1, fw * fh)
+        out.append({
+            "label": det.label,
+            "conf":  round(float(det.confidence), 2),
+            "lat":   round(float(lateral), 2),
+            "size":  round(float(size), 3),
+            "tid":   getattr(det, "track_id", None),
+        })
+    return out
+
+
+# =============================================================================
+# ASYNC VIZ WORKER — render overlay + write PNGs OFF the control thread
+# =============================================================================
+# render_overlay (~4.5 ms) + two PNG writes (~4.6 ms) + os.replace's Windows
+# lock-retry backoff (up to ~0.6 s when the viewer or Defender momentarily
+# holds a file) used to run INLINE in the Webots step loop. With basicTimeStep
+# = 8 ms that work alone blew the per-step budget, and the retry stalls
+# throttled the whole simulation — worst exactly when the viewer was open.
+# Moving it to a daemon thread lets robot.step() run free: the worker renders
+# and writes the most recent frame it's been handed and silently drops any it
+# can't keep up with (size-1 queue, newest wins). cv2 + numpy release the GIL
+# during the heavy ops, so this genuinely overlaps the control loop.
+
+_viz_q = queue.Queue(maxsize=1)
+
+
+def _viz_worker():
+    while True:
+        item = _viz_q.get()
+        if item is None:
+            return
+        frame_bgr, avoid, depth_map, status_lines, detections, ground_y, status = item
+        try:
+            overlay = render_overlay(frame_bgr, avoid, depth_map, status_lines,
+                                     detections=detections, ground_y=ground_y)
+            write_view(overlay)
+            write_raw(frame_bgr)   # clean copy for the VLM
+            if status is not None:
+                _atomic_json_write(status)
+        except Exception as e:
+            print(f"[viz_worker] {e}")
+
+
+threading.Thread(target=_viz_worker, daemon=True).start()
+
+
+def submit_viz(frame_bgr, avoid, depth_map, status_lines, detections, ground_y,
+               status=None):
+    """Hand the latest frame state to the viz worker without blocking. If the
+    worker is still busy with the previous frame, drop that one and keep the
+    newest — a live view only ever wants the most recent frame. Every value
+    passed is a fresh per-iteration object (the camera frame, avoid dict and
+    status list are rebuilt each step; depth_map is read-only after creation),
+    so the worker can render from them while the control loop moves on."""
+    item = (frame_bgr, avoid, depth_map, status_lines, detections, ground_y, status)
+    if _viz_q.full():
+        try:
+            _viz_q.get_nowait()
+        except queue.Empty:
+            pass
+    try:
+        _viz_q.put_nowait(item)
+    except queue.Full:
+        pass
 
 
 # Initial placeholder + HTML viewer (one-shot)
@@ -604,6 +804,11 @@ depth_map       = None
 last_detections = []
 frame_count     = 0
 target_altitude = TARGET_ALTITUDE_INIT   # shown in HUD before first hypervisor tick
+
+# EMA state for the avoidance dodge (see AVOID_SMOOTH). Persisted across steps
+# so the roll/yaw command can't whip sign frame-to-frame.
+roll_avoid_smoothed = 0.0
+yaw_avoid_smoothed  = 0.0
 
 while robot.step(basic_step) != -1:
     frame_count += 1
@@ -720,20 +925,45 @@ while robot.step(basic_step) != -1:
 
     if intent.is_force:
         brake = 0.0; yaw_avoid = 0.0; roll_avoid = 0.0; climb_bias = 0.0
+        # Drop the smoother to zero so a force command isn't fighting a
+        # decaying dodge from the previous obstacle.
+        roll_avoid_smoothed = 0.0
+        yaw_avoid_smoothed  = 0.0
     else:
         brake      = avoid["brake_factor"] if intent.accept_brake       else 0.0
         # Both yaw and roll avoidance ride the same intent flag — the verb
         # opts into "let the avoider steer me" or it doesn't. Roll is the
         # dominant axis (heading-preserving strafe); yaw is a tiny bias.
-        yaw_avoid  = avoid["yaw_cmd"]      if intent.accept_yaw_avoid   else 0.0
-        roll_avoid = avoid["roll_cmd"]     if intent.accept_yaw_avoid   else 0.0
+        yaw_raw    = avoid["yaw_cmd"]      if intent.accept_yaw_avoid   else 0.0
+        roll_raw   = avoid["roll_cmd"]     if intent.accept_yaw_avoid   else 0.0
         climb_bias = (avoid["climb_cmd"] * AVOID_CLIMB_GAIN
                       if intent.accept_climb_avoid else 0.0)
+
+        # Temporal smoothing (EMA) + hard clamp. The raw centroid-driven roll
+        # flips sign on noisy frames; smoothing keeps the dodge committed to
+        # one side so the airframe slides past instead of oscillating into the
+        # ground. The clamp bounds the worst-case bank.
+        roll_avoid_smoothed = (AVOID_SMOOTH * roll_avoid_smoothed
+                               + (1.0 - AVOID_SMOOTH) * roll_raw)
+        yaw_avoid_smoothed  = (AVOID_SMOOTH * yaw_avoid_smoothed
+                               + (1.0 - AVOID_SMOOTH) * yaw_raw)
+        roll_avoid = float(np.clip(roll_avoid_smoothed,
+                                   -AVOID_ROLL_CLAMP, AVOID_ROLL_CLAMP))
+        yaw_avoid  = yaw_avoid_smoothed
+
+        # Bank-authority cap. Some maneuvers (e.g. the high-altitude sweep) keep
+        # avoidance ON but limit how hard it may bank — at altitude the ground in
+        # view drove the avoider to ±3-4 roll and it oscillated into a flip. This
+        # scales the dodge so it can still steer/brake but can't tip the airframe.
+        # Default authority is 1.0 (no change) for every normal command.
+        roll_avoid *= intent.avoid_authority
+        yaw_avoid  *= intent.avoid_authority
 
     pitch_disturbance = intent.forward_speed * MISSION_FORWARD_PITCH * (1.0 - brake)
     yaw_disturbance   = (intent.yaw_rate * INTENT_YAW_GAIN
                          + yaw_avoid - AVOID_YAW_DAMPING * yaw_vel)
-    roll_disturbance  = roll_avoid
+    # Executor strafe (orbit) + avoidance dodge share the roll axis.
+    roll_disturbance  = roll_avoid + intent.roll_rate * INTENT_ROLL_GAIN
     target_altitude   = float(np.clip(intent.target_altitude + climb_bias, 0.1, 30.0))
 
     # ------------------------------------------------------------------
@@ -762,21 +992,37 @@ while robot.step(basic_step) != -1:
     status_lines = [
         "{}  {}".format("!FORCE!" if intent.is_force else " norm  ",
                         intent.status),
-        "avoid: dgr={:.2f} brk={:.2f} roll={:+.2f} yaw={:+.2f} "
+        "avoid: sev={:.2f} frac={:.3f} brk={:.2f} roll={:+.2f} yaw={:+.2f} "
         "raw_max={:3d} thr={}".format(
-            avoid["max_danger"], avoid["brake_factor"],
-            avoid["roll_cmd"], avoid["yaw_cmd"],
+            avoid["max_danger"], avoid.get("danger_frac", 0.0),
+            avoid["brake_factor"], avoid["roll_cmd"], avoid["yaw_cmd"],
             avoid.get("raw_max", 0), NEAR_THRESHOLD),
         "alt={:.2f}m (tgt={:.2f})  hdg={:.0f}°  yaw_rate={:+.2f} rad/s  "
         "pitch={:+.2f} ground_y={}".format(
             altitude, target_altitude, heading_deg, yaw_vel,
             pitch_rad, ground_y_cam),
     ]
-    overlay = render_overlay(frame_bgr, avoid, depth_map, status_lines,
-                             detections=last_detections,
-                             ground_y=ground_y_cam)
-    write_view(overlay)
-    write_raw(frame_bgr)   # clean copy for the VLM
+    # Telemetry + detections bus for the GCS GUI. Assembling this is cheap
+    # (a handful of numbers + a short list); the actual disk write happens on
+    # the viz thread so the control loop stays clear.
+    status_json = {
+        "t":          round(robot.getTime(), 2),
+        "alt":        round(float(altitude), 2),
+        "target_alt": round(float(target_altitude), 2),
+        "heading":    round(float(heading_deg), 1),
+        "yaw_rate":   round(float(yaw_vel), 2),
+        "sev":        round(float(avoid["max_danger"]), 2),
+        "frac":       round(float(avoid.get("danger_frac", 0.0)), 3),
+        "brake":      round(float(avoid["brake_factor"]), 2),
+        "force":      bool(intent.is_force),
+        "status":     intent.status,
+        "detections": detections_to_json(last_detections, cam_w, cam_h),
+    }
+
+    # Off-thread render + write. The control loop never blocks on overlay
+    # compositing, PNG encoding, or Windows file-lock retries (see _viz_worker).
+    submit_viz(frame_bgr, avoid, depth_map, status_lines,
+               last_detections, ground_y_cam, status=status_json)
 
     # Print to console every ~1s
     if frame_count % 30 == 1:

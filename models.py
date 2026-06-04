@@ -3,10 +3,13 @@ Model loaders for the live controller.
 ======================================
 
 `load_models()` returns (yolo_model, depth_pipe) configured for the ground
-station's 4GB GPU budget: YOLO-World pinned to CPU, Depth Anything V2 on
-GPU in fp16 when available, CPU fp32 otherwise.
+station's 4GB GPU budget: both YOLO-World and Depth Anything V2 default to
+the GPU (depth in fp16, ~115 MB; YOLO-World ~300 MB), falling back to CPU
+when CUDA is unavailable.
 
-Override the depth device with the DEPTH_DEVICE env var (auto / cuda / cpu).
+Override per-model with env vars (each accepts auto / cuda / cpu):
+    DEPTH_DEVICE   — Depth Anything V2 device
+    YOLO_DEVICE    — YOLO-World device
 """
 
 import os
@@ -27,11 +30,27 @@ from transformers import pipeline
 
 # YOLO-World replaces COCO-class YOLO11n: it's open-vocabulary, so we get the
 # classes we actually care about ("windmill", "tree", "pole") instead of COCO
-# surrogates ("umbrella", "stop sign"). The model runs on CPU because a 4GB
-# GPU does not have room for both Depth Anything V2 and YOLO once the
-# desktop is loaded.
+# surrogates ("umbrella", "stop sign").
 YOLO_MODEL_NAME = "yolov8s-world.pt"
-YOLO_DEVICE = "cpu"
+
+# YOLO-World device. Default "auto" → GPU when available, CPU otherwise.
+# The depth model only needs ~115 MB in fp16, so a 4 GB card has plenty of
+# room for YOLO-World on the GPU too. That matters a lot: yolov8s-world on
+# the CPU costs hundreds of ms per detection and, sharing cores with the
+# control loop, throttles the whole simulation whenever look_for/pilot runs.
+# Override with YOLO_DEVICE=cpu to reclaim that VRAM for Webots.
+_YOLO_DEVICE_ENV = os.environ.get("YOLO_DEVICE", "auto").strip().lower()
+if _YOLO_DEVICE_ENV in ("auto", ""):
+    YOLO_DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
+elif _YOLO_DEVICE_ENV in ("cuda", "cuda:0", "gpu"):
+    if not torch.cuda.is_available():
+        raise RuntimeError("YOLO_DEVICE=cuda but torch.cuda.is_available() is False")
+    YOLO_DEVICE = "cuda:0"
+elif _YOLO_DEVICE_ENV == "cpu":
+    YOLO_DEVICE = "cpu"
+else:
+    raise ValueError(f"Unrecognised YOLO_DEVICE={_YOLO_DEVICE_ENV!r}; "
+                     "expected one of: auto, cuda, cpu.")
 YOLO_CLASSES = [
     "car", "truck", "bus", "person",
     "windmill", "wind turbine",
@@ -91,6 +110,20 @@ def load_models():
             device=depth_device_id,
             torch_dtype=DEPTH_DTYPE,
         )
+
+    # Confirm where the models actually landed — pipeline(device=...) can
+    # silently fall back to CPU on some transformers/accelerate combos, so we
+    # report the real parameter device rather than what we requested.
+    try:
+        _depth_dev = next(depth_pipe.model.parameters()).device
+        print(f"[INFO] Depth model parameters live on: {_depth_dev}")
+    except Exception as _e:
+        print(f"[INFO] (could not introspect depth device: {_e})")
+    try:
+        _yolo_dev = next(yolo_model.model.parameters()).device
+        print(f"[INFO] YOLO-World parameters live on: {_yolo_dev}")
+    except Exception as _e:
+        print(f"[INFO] (could not introspect YOLO device: {_e})")
 
     print("[INFO] Models loaded successfully.")
     return yolo_model, depth_pipe

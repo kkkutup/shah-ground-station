@@ -1,0 +1,18 @@
+# Windows install (Python 3.14).
+# Install in this order:
+#   # CUDA torch (RTX 2050 + 596.xx driver; ~3 GB download):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   # ...or CPU-only if you have no Nvidia GPU / want to keep VRAM for Webots:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-win.txt
+#
+# Pair this with DEPTH_DEVICE in .env: "auto" for CUDA, "cpu" to force CPU.
+# Why not use the Linux requirements.txt: it pins nvidia-cufile (Linux-only)
+# and many nvidia-* transitive deps that have no Windows wheels.
+
+ultralytics
+transformers
+huggingface_hub
+opencv-python
+Pillow
+numpy
