@@ -9,7 +9,7 @@ herhangi reinforcement eğitim aşaması içermemesidir. Teoride ilk kez bulundu
 ortamlarda dahi verilen hedefleri tanımlayıp çeşitli yaklaşma manevraları
 gerçekleştirebilir.
 
-## neden böyle bi' yaklaşım
+## Neden böyle bi' yaklaşım
 
 Saha koşullarında GNSS çoğu zaman ya jamming altında ya da hiç yok. Bu yüzden
 konumu dışarıdan beslemek yerine, aracın yalnızca onboard sensörlerinden (tek
@@ -17,23 +17,18 @@ kamera + barometre/altimetre) çevreyi çıkarması hedeflendi. Konum tutuşu (x
 bilinçli olarak maskelendi; yalnızca z (irtifa) kullanılıyor, yani sistem GPS'siz
 bi' FPV uçuşuna mümkün olduğunca yakın koşulda sınanıyor.
 
-İkinci tasarım kararı kamerayı gövdeye sabit montelemek oldu. Jimbal yok; gövde
-yalpaladıkça/yunusladıkça frame de sallanıyor. Bu, algılama katmanını gerçek uçuş
-gürültüsüne maruz bırakıyor ve sistemin sabit, temiz görüntüye bağımlı kalmasını
-engelliyor.
-
 Reinforcement aşaması bilinçli olarak dışarıda bırakıldı. Hedef tanıma
 open-vocabulary bi' detector üzerinden yürüdüğü için sistem önceden görmediği
 sınıfları da prompt'la çağırabiliyor; bu da onu eğitildiği dağılıma kilitli
 kalmaktan kurtarıyor.
 
-## mimari
+## Mimari
 
 Kestrel iki ayrı process olarak koşar, ikisi de aynı makinede ama birbirinden
 bağımsız. Haberleşme basit bi' dosya bus'ı üzerinden: bi' taraf annotated kamera
 frame'ini ve telemetriyi diske yazar, diğeri okur.
 
-**Controller.** Webots'un içinde `<extern>` client olarak koşar; asıl uçuşu yapan
+**Controller.** Webots'un içinde `<extern>` client olarak çalışır; asıl uçuşu yapan
 kısım burası. Her 8 ms'lik tick'te IMU'yu, barometreyi ve kamerayı okur, Mavic 2
 Pro stabilizasyon PID'lerini çalıştırır, engelden kaçınma ile aktif komutun
 ürettiği intent'i birleştirip dört rotoru sürer. Depth estimation ve detection
@@ -47,7 +42,7 @@ hiç import etmez. Bu yüzden iki tarafı bağımsızca restart edebilirsin. Pay
 dosyalar `/tmp/…` altında (Windows'ta `C:\tmp\`) tutulur; iki process de aynı
 makinede olduğu için bu yol hızlı bi' yerel mailbox gibi davranır.
 
-## algılama katmanı
+## Algılama katmanı
 
 **Depth estimation.** Tek kameradan göreli derinlik için Depth-Anything-V2
 (Small) kullanılıyor. Model GPU'da `float16` ile koşar ve frame başına 0–255
@@ -59,7 +54,7 @@ Klasik detector'lardan farkı sabit bi' sınıf setine bağlı olmaması: çalı
 anında `set_classes(["car"])` ile istenen sınıf prompt'lanıyor ve hedef sınıf
 ground station'dan canlı değiştirilebiliyor.
 
-> YOLO-World CPU'da koşuyor. GPU'da iken runtime `set_classes()` çağrısı sınıf
+> YOLO-World CPU'da çalışıyor. GPU'da iken runtime `set_classes()` çağrısı sınıf
 > text-embedding'lerini CPU'da kurup cuda'ya taşımıyor, dolayısıyla `predict()`
 > her frame device-mismatch'le patlayıp sessizce sıfır detection döndürüyor.
 > CPU bunu komple bypass ediyor; latency'yi worker thread soğurduğu için uçuş
@@ -75,7 +70,7 @@ kayıtlarına çevirir, EMA smoothing ve hız tabanlı coast ile tek kötü fram
 öldürmesini engeller. Miss budget kontrol tick'i cinsinden, 8 ms'lik loop'a göre
 ~1.5 s tolerans verecek şekilde kalibre edildi.
 
-## uçuş ve engelden kaçınma
+## Uçuş ve engelden kaçınma
 
 Stabilizasyon için Mavic 2 Pro referans PID yapısı kullanılıyor; her tick'te roll,
 pitch, yaw IMU'dan okunup dört rotor itkisi hesaplanıyor. Konum için GPS kapalı,
@@ -93,7 +88,7 @@ engel üstünden climb bileşenleri eklenir.
 Kaçınma hover'da bile aktif. Proximity-gated olduğu için boş sahnede sıfır verir,
 yalnızca bi' engel yaklaşınca strafe/climb ile uzaklaşır.
 
-## komut sistemi (hipervizör)
+## Komut sistemi (hipervizör)
 
 Tüm yüksek seviye davranış bi' komut kuyruğu ve verb executor'ları üzerinden
 yönetiliyor. Verb seti: `takeoff`, `land`, `hold`, `forward`, `turn`, `climb`,
@@ -106,7 +101,7 @@ Kilitlenme veya `abort` gibi kendiliğinden bitmeyen durumlar **cooperative
 preemption** ile çalışır: kuyruğa yeni komut gelince mevcut intent ona yer açıp
 devreder. Bu sayede operatör ABORT'a basmadan da yeni komutla kontrolü alabilir.
 
-## hedef arama ve kilitlenme
+## Hedef arama ve kilitlenme
 
 `find <nesne>` (`look_for` verb'ü) şu state machine'i koşar:
 
@@ -130,7 +125,7 @@ Sağlamlaştırmalar: confidence floor'un altındaki ve mevcut kilitten uzağa
 tracker kilitten saparsa reset edilir; hedef anlık kaybolunca kısa bi' grace
 penceresiyle yeniden yakalanmaya çalışılır.
 
-## geliştirme sürecinde çözülen problemler
+## Geliştirme sürecinde çözülen problemler
 
 Projenin en çok zaman alan kısmı buydu; problemlerin çoğu gerçek uçuş log'larına
 bakarak tek tek izole edilip çözüldü.
@@ -149,7 +144,7 @@ bakarak tek tek izole edilip çözüldü.
   yaratıyordu. Avoidance kapatılmak yerine bank authority sınırlandı; yani kaçınma
   hâlâ açık ama gövdeyi devirecek kadar yatamıyor.
 
-## donanım kısıtları
+## Donanım kısıtları
 
 Geliştirme 4 GB VRAM'lı bi' RTX 2050 üzerinde yapıldı ve bu kısıt model
 yerleşimini doğrudan belirledi: depth modeli GPU'da `float16` (~250–400 MB), YOLO
@@ -157,14 +152,14 @@ CPU'da (hem device bug hem ~600 MB VRAM tasarrufu), tüm ağır işler ayrı
 thread'lerde drop-old kuyrukla. Bu sayede 8 ms'lik kontrol loop'u modelin
 latency'sinden etkilenmez.
 
-## çalıştırma
+## Çalıştırma
 
 Önce Webots açılıp dünya yüklenir; `<extern>` controller bağlantı beklemeye
 geçer. Sonra controller başlatılır (`run_controller.ps1`), Webots'a bağlanıp uçuşa
 hazır olur. En son ground station açılır (`viewer.py`) ve komut verilmeye başlanır.
 Detaylı kurulum/kullanım `README.md`'de.
 
-## sonuç ve eksikler
+## Sonuç ve eksikler
 
 Sistem; tek kameradan engelden kaçınma, prompt'lanan hedefi tek başına arama,
 bulunca kararlı kilitlenme ve bulamayınca yukarı çıkıp tarama davranışlarını
